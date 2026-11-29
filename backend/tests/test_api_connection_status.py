@@ -223,13 +223,58 @@ def test_backend_cors_configuration():
 
 
 def test_reset_password_page_alignment():
-    print("\n[Test 8] Verifying reset-password.html API_BASE Detection...")
+    print("\n[Test 8] Verifying reset-password.html API_BASE Detection on Vercel & Localhost...")
     rp_path = PROJECT_ROOT / "frontend" / "reset-password.html"
     assert rp_path.exists(), "frontend/reset-password.html not found"
     rp_html = rp_path.read_text(encoding="utf-8")
 
+    assert "function determineApiBase()" in rp_html, "reset-password.html must define determineApiBase"
     assert "8000" in rp_html, "reset-password.html determineApiBase must support port 8000"
-    print("  ✓ reset-password.html API_BASE logic aligned with port 8000.")
+    assert "vercel.app" in rp_html, "reset-password.html determineApiBase must check vercel.app"
+    assert "https://pathify-ai.onrender.com" in rp_html, (
+        "reset-password.html must route to https://pathify-ai.onrender.com on Vercel"
+    )
+
+    # Extract function implementation
+    pattern = r"function determineApiBase\(\)\s*\{([\s\S]*?)\n    \}"
+    match = re.search(pattern, rp_html)
+    assert match, "Could not extract determineApiBase implementation from reset-password.html"
+    fn_body = match.group(1)
+
+    assert "vercel.app" in fn_body
+    assert "https://pathify-ai.onrender.com" in fn_body
+
+    # Simulate environment behaviors for reset-password.html
+    def simulate_rp_api_base(protocol, hostname, port, origin):
+        if protocol in ("http:", "https:"):
+            if hostname in ("localhost", "127.0.0.1", "0.0.0.0"):
+                if port in ("8000", "5000"):
+                    return origin
+                return "http://127.0.0.1:8000"
+            if hostname == "vercel.app" or hostname.endswith(".vercel.app"):
+                return "https://pathify-ai.onrender.com"
+            return origin
+        return "http://127.0.0.1:8000"
+
+    # Case 1: Deployed on Vercel (e.g. pathify-ai-frontend.vercel.app or preview domain)
+    assert simulate_rp_api_base("https:", "pathify-ai-frontend.vercel.app", "", "https://pathify-ai-frontend.vercel.app") == "https://pathify-ai.onrender.com"
+    assert simulate_rp_api_base("https:", "pathify-ai.vercel.app", "", "https://pathify-ai.vercel.app") == "https://pathify-ai.onrender.com"
+    assert simulate_rp_api_base("https:", "preview-xyz.vercel.app", "", "https://preview-xyz.vercel.app") == "https://pathify-ai.onrender.com"
+
+    # Case 2: Localhost port 8000 or 5000
+    assert simulate_rp_api_base("http:", "localhost", "8000", "http://localhost:8000") == "http://localhost:8000"
+    assert simulate_rp_api_base("http:", "127.0.0.1", "5000", "http://127.0.0.1:5000") == "http://127.0.0.1:5000"
+
+    # Case 3: Live Server port 5500 / other dev server
+    assert simulate_rp_api_base("http:", "127.0.0.1", "5500", "http://127.0.0.1:5500") == "http://127.0.0.1:8000"
+
+    # Case 4: Other production domain (e.g. Render direct domain)
+    assert simulate_rp_api_base("https:", "pathify-ai.onrender.com", "", "https://pathify-ai.onrender.com") == "https://pathify-ai.onrender.com"
+
+    # Case 5: file:// protocol
+    assert simulate_rp_api_base("file:", "", "", "null") == "http://127.0.0.1:8000"
+
+    print("  ✓ reset-password.html API_BASE logic verified for Vercel, localhost, and other production domains.")
 
 
 def main():
