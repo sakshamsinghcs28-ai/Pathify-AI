@@ -242,7 +242,8 @@ html.light .bg-indigo-900\/60 {
 }
 
 /* Health Badge */
-html.light #health-badge {
+html.light #health-badge,
+html.light #health-badge.bg-emerald-950\/80 {
   background-color: #ECFDF5 !important;
   border-color: #A7F3D0 !important;
   color: #047857 !important;
@@ -254,10 +255,12 @@ html.light #health-badge.bg-rose-950\/80 {
   color: #B91C1C !important;
 }
 
+html.light #health-badge.bg-amber-950\/80,
+html.light #health-badge.bg-yellow-950\/80,
 html.light #health-badge.bg-slate-800\/80 {
-  background-color: #F1F5F9 !important;
-  border-color: #CBD5E1 !important;
-  color: #64748B !important;
+  background-color: #FFFBEB !important;
+  border-color: #FDE68A !important;
+  color: #B45309 !important;
 }
 
 html.light #health-badge span.bg-emerald-400 {
@@ -268,8 +271,10 @@ html.light #health-badge span.bg-rose-400 {
   background-color: #DC2626 !important;
 }
 
+html.light #health-badge span.bg-amber-400,
+html.light #health-badge span.bg-yellow-400,
 html.light #health-badge span.bg-slate-400 {
-  background-color: #94A3B8 !important;
+  background-color: #D97706 !important;
 }
 
 /* Logged-In User Navigation Chip */

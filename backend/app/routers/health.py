@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -11,6 +12,16 @@ from backend.app.schemas.health import HealthResponse
 logger = logging.getLogger("pathify.health")
 
 router = APIRouter(tags=["Health"])
+
+
+@router.get("/health")
+async def lightweight_health_check():
+    """Lightweight health check endpoint verifying FastAPI process availability."""
+    return {
+        "status": "ok",
+        "message": "Pathify-AI Backend API is running smoothly",
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
 
 
 @router.get("/api/health", response_model=HealthResponse)

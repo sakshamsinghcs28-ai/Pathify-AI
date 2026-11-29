@@ -23,12 +23,17 @@ class AppSettings(BaseSettings):
     cors_origins: list[str] = [
         "http://localhost:5000",
         "http://127.0.0.1:5000",
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:5500",
         "http://127.0.0.1:5500",
+        "http://localhost:5501",
+        "http://127.0.0.1:5501",
+        "null",
     ]
-    cors_origin_regex: Optional[str] = r"^https://.*\.onrender\.com$"
+    cors_origin_regex: Optional[str] = r"^(https://.*\.onrender\.com|http://(localhost|127\.0\.0\.1)(:\d+)?)$"
 
     # Authentication & JWT Settings (No hardcoded fallback secret)
     jwt_secret_key: str = ""
@@ -82,10 +87,15 @@ class AppSettings(BaseSettings):
         default_origins = [
             "http://localhost:5000",
             "http://127.0.0.1:5000",
+            "http://localhost:8000",
+            "http://127.0.0.1:8000",
             "http://localhost:3000",
             "http://127.0.0.1:3000",
             "http://localhost:5500",
             "http://127.0.0.1:5500",
+            "http://localhost:5501",
+            "http://127.0.0.1:5501",
+            "null",
         ]
         origins_set = set(default_origins)
 

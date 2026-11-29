@@ -89,8 +89,8 @@
 
       <!-- System Health & Authentication Controls -->
       <div class="flex items-center space-x-3">
-        <div id="health-badge" class="flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-slate-800/80 border border-slate-700/60 text-slate-400">
-          <span id="health-dot" class="w-2 h-2 rounded-full bg-slate-400 animate-pulse"></span>
+        <div id="health-badge" onclick="checkHealth()" class="cursor-pointer flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-950/80 border border-amber-800/60 text-amber-400 transition-colors" title="API Status: Connecting... (Click to re-check)">
+          <span id="health-dot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
           <span id="health-text">Connecting...</span>
         </div>
 

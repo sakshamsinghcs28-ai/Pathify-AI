@@ -208,24 +208,39 @@ function getTabDisplayName(tab) {
 }
 
 // Determine API Base URL intelligently:
-// - If loaded over HTTP/HTTPS in a browser, use window.location.origin (works for production Render domains, custom domains, and local unified port 5000/8000).
-// - If loaded from a separate frontend dev server (e.g. Live Server on 5500 or 3000), point to backend on 5000.
-// - If loaded via file:// protocol or non-browser, fall back to http://127.0.0.1:5000.
+// - If loaded over HTTP/HTTPS in a browser on a backend port (8000 or 5000) or production domain, use window.location.origin.
+// - If loaded from a separate frontend dev server (e.g. VS Code Live Server on 5500, 5501, 3000, 5173, etc.), default to FastAPI backend on 8000.
+// - If loaded via file:// protocol or non-browser, default to FastAPI backend on http://127.0.0.1:8000.
 function determineApiBase() {
-  if (typeof window !== "undefined" && window.location && window.location.origin) {
+  if (typeof window !== "undefined" && window.location) {
     const protocol = window.location.protocol;
     if (protocol === "http:" || protocol === "https:") {
+      const hostname = window.location.hostname;
       const port = window.location.port;
-      if (port === "5500" || port === "3000") {
-        return "http://127.0.0.1:5000";
+
+      // Local loopback hostnames
+      if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "0.0.0.0") {
+        // If frontend is served directly by the backend on port 8000 or 5000
+        if (port === "8000" || port === "5000") {
+          return window.location.origin;
+        }
+        // If served by VS Code Live Server (port 5500, 5501, etc.) or another dev server,
+        // point to the FastAPI backend running on port 8000
+        return "http://127.0.0.1:8000";
       }
+
+      // Production or remote domain (e.g. Render, custom domain)
       return window.location.origin;
     }
   }
-  return "http://127.0.0.1:5000";
+  // Loaded via file:// protocol or local filesystem
+  return "http://127.0.0.1:8000";
 }
 
 let API_BASE = determineApiBase();
+if (typeof window !== "undefined") {
+  window.API_BASE = API_BASE;
+}
 
 // -------------------------------------------------------------
 // Theme Management (Dark Mode & Light Mode)
@@ -452,14 +467,25 @@ function switchTab(tabName, updateHash = true) {
 // -------------------------------------------------------------
 // Health Check with Multi-Port Auto-Discovery
 // -------------------------------------------------------------
-function setHealthIndicator(connected) {
+function setHealthIndicator(status) {
   const badge = document.getElementById("health-badge");
   const text = document.getElementById("health-text");
   const dot = document.getElementById("health-dot") || (badge ? badge.querySelector("span:first-child") : null);
 
-  if (connected) {
+  // Normalize status argument: accepts 'connected' / true, 'disconnected' / false, or 'connecting'
+  let state = "connecting";
+  if (status === true || status === "connected") {
+    state = "connected";
+  } else if (status === false || status === "disconnected") {
+    state = "disconnected";
+  } else if (status === "connecting" || status === "checking") {
+    state = "connecting";
+  }
+
+  if (state === "connected") {
     if (badge) {
-      badge.className = "flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-950/80 border border-emerald-800/60 text-emerald-400";
+      badge.className = "cursor-pointer flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-950/80 border border-emerald-800/60 text-emerald-400 transition-colors";
+      badge.setAttribute("title", "API Status: Connected (Click to re-check)");
     }
     if (dot) {
       dot.className = "w-2 h-2 rounded-full bg-emerald-400 animate-pulse";
@@ -467,9 +493,10 @@ function setHealthIndicator(connected) {
     if (text) {
       text.textContent = "API Connected";
     }
-  } else {
+  } else if (state === "disconnected") {
     if (badge) {
-      badge.className = "flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-rose-950/80 border border-rose-800/60 text-rose-400";
+      badge.className = "cursor-pointer flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-rose-950/80 border border-rose-800/60 text-rose-400 transition-colors";
+      badge.setAttribute("title", "API Status: Disconnected (Click to retry)");
     }
     if (dot) {
       dot.className = "w-2 h-2 rounded-full bg-rose-400";
@@ -477,55 +504,126 @@ function setHealthIndicator(connected) {
     if (text) {
       text.textContent = "API Disconnected";
     }
+  } else {
+    // state === "connecting"
+    if (badge) {
+      badge.className = "cursor-pointer flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-950/80 border border-amber-800/60 text-amber-400 transition-colors";
+      badge.setAttribute("title", "API Status: Connecting...");
+    }
+    if (dot) {
+      dot.className = "w-2 h-2 rounded-full bg-amber-400 animate-pulse";
+    }
+    if (text) {
+      text.textContent = "Connecting...";
+    }
   }
 }
 
+let isHealthChecking = false;
+
 async function checkHealth() {
+  if (isHealthChecking) return;
+  isHealthChecking = true;
+
+  // Display yellow connecting indicator while actively checking
+  setHealthIndicator("connecting");
+
   const candidates = [];
-  if (typeof window !== "undefined" && window.location) {
-    const port = window.location.port;
-    if (port === "5000" || port === "8000") {
+
+  // 1. Current API_BASE
+  if (typeof API_BASE === "string" && API_BASE.trim()) {
+    candidates.push(API_BASE.trim());
+  }
+
+  // 2. window.location origin if HTTP/HTTPS
+  if (typeof window !== "undefined" && window.location && window.location.origin) {
+    const protocol = window.location.protocol;
+    if (protocol === "http:" || protocol === "https:") {
       candidates.push(window.location.origin);
     }
   }
-  candidates.push("http://127.0.0.1:5000");
-  candidates.push("http://localhost:5000");
+
+  // 3. Known FastAPI backend addresses, prioritizing port 8000 then 5000
   candidates.push("http://127.0.0.1:8000");
   candidates.push("http://localhost:8000");
+  candidates.push("http://127.0.0.1:5000");
+  candidates.push("http://localhost:5000");
 
-  const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
-
-  for (const base of uniqueCandidates) {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2000);
-      const res = await fetch(`${base}/api/health`, {
-        method: "GET",
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        // Verify both API responsiveness and live database connectivity
-        if (data && data.status === "ok" && (data.database === undefined || data.database === "connected")) {
-          const previousBase = API_BASE;
-          API_BASE = base;
-          setHealthIndicator(true);
-          if (previousBase !== base && state.roles.length === 0 && isAuthenticated()) {
-            loadRoles();
-          }
-          return true;
-        }
-      }
-    } catch (err) {
-      // Candidate unreachable, continue probe
+  // De-duplicate preserving order and strip trailing slashes
+  const uniqueCandidates = [];
+  const seen = new Set();
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const clean = raw.replace(/\/+$/, "");
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      uniqueCandidates.push(clean);
     }
   }
 
-  // If all probes failed or database connection could not be verified
-  setHealthIndicator(false);
-  return false;
+  try {
+    for (const base of uniqueCandidates) {
+      try {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 2000);
+
+        // Probe existing backend health endpoint first (/api/health)
+        let res = null;
+        try {
+          res = await fetch(`${base}/api/health`, {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            signal: controller.signal,
+          });
+        } catch (e) {
+          // Connection failed or aborted, try fallback
+        }
+
+        // If /api/health returned 404 or connection failed, try lightweight /health endpoint
+        if (!res || res.status === 404) {
+          const fallbackController = new AbortController();
+          const fallbackTimeoutId = setTimeout(() => fallbackController.abort(), 1500);
+          try {
+            res = await fetch(`${base}/health`, {
+              method: "GET",
+              headers: { Accept: "application/json" },
+              signal: fallbackController.signal,
+            });
+          } catch (e) {
+            // Fallback probe failed
+          } finally {
+            clearTimeout(fallbackTimeoutId);
+          }
+        }
+        clearTimeout(timeoutId);
+
+        if (res && res.ok) {
+          const data = await res.json().catch(() => null);
+          // Backend responding successfully
+          if (data && data.status === "ok") {
+            const previousBase = API_BASE;
+            API_BASE = base;
+            if (typeof window !== "undefined") {
+              window.API_BASE = base;
+            }
+            setHealthIndicator("connected");
+            if (previousBase !== base && state.roles && state.roles.length === 0 && typeof isAuthenticated === "function" && isAuthenticated()) {
+              loadRoles();
+            }
+            return true;
+          }
+        }
+      } catch (err) {
+        // Candidate unreachable, probe next candidate
+      }
+    }
+
+    // All probes failed or backend unreachable
+    setHealthIndicator("disconnected");
+    return false;
+  } finally {
+    isHealthChecking = false;
+  }
 }
 
 // -------------------------------------------------------------
@@ -1730,7 +1828,7 @@ async function handleForgotPasswordSubmit(e) {
   } catch (err) {
     console.error("Forgot password error:", err);
     const msg = (err.name === "TypeError" && err.message.includes("fetch"))
-      ? `Cannot reach backend API at ${API_BASE}. Please ensure FastAPI is running on port 5000.`
+      ? `Cannot reach backend API at ${API_BASE}. Please ensure FastAPI is running on port 8000 or 5000.`
       : (err.message || "Failed to dispatch reset email. Please verify the email or try again later.");
     showAuthAlert(msg, "error");
   } finally {
