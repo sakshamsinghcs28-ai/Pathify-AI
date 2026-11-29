@@ -26,6 +26,9 @@ from backend.app.config import app_settings
 from backend.app.schemas.chat import ChatMessage, ChatRequest, ChatResponse
 from backend.app.services.chat_service import (
     SUPPORTED_GEMINI_MODELS,
+    TOTAL_GEMINI_DEADLINE_SECONDS,
+    MODEL_TIMEOUT_BUDGETS,
+    SDK_CLIENT_TIMEOUT_MS,
     ModelAvailabilityCache,
     _unavailable_models,
     infer_target_role,
@@ -76,13 +79,15 @@ def test_1_primary_model_configuration():
             history=[],
         ))
         init_kwargs = mock_client_cls.call_args.kwargs
-        assert init_kwargs["http_options"].timeout == 35000, "SDK Client timeout not configured to 35000ms!"
+        assert init_kwargs["http_options"].timeout == SDK_CLIENT_TIMEOUT_MS, (
+            f"SDK Client timeout not configured to {SDK_CLIENT_TIMEOUT_MS}ms!"
+        )
         call_kwargs = mock_client.aio.models.generate_content.call_args.kwargs
         assert call_kwargs["model"] == "gemini-3.8-flash"
         assert "Gemini 3.8 Flash" in model_name
         assert "guidance from gemini-3.8-flash" in reply
-        print("  ✓ Primary model gemini-3.8-flash configured and used by default.", flush=True)
-        print("  ✓ SDK Client initialized with HttpOptions(timeout=35000) (staggered with 40.0s outer asyncio deadline).", flush=True)
+        print(f"  ✓ Primary model gemini-3.8-flash configured and used by default.", flush=True)
+        print(f"  ✓ SDK Client initialized with HttpOptions(timeout={SDK_CLIENT_TIMEOUT_MS}).", flush=True)
 
 
 def test_2_fallback_model_selection():
@@ -670,9 +675,9 @@ def test_13_timeout_cache_ttl_and_alignment():
     _unavailable_models.clear()
 
     # D. Timeout alignment verification
-    # Inner SDK timeout = 35000ms (35.0s)
-    # Outer asyncio.wait_for = 40.0s
-    # Cushion = 5.0s (>= 3.0s buffer required to allow SDK to report socket timeout)
+    # Inner SDK timeout = SDK_CLIENT_TIMEOUT_MS (15000ms = 15.0s)
+    # Total Gemini deadline = TOTAL_GEMINI_DEADLINE_SECONDS (38.0s)
+    # Per-model timeouts are capped to prevent consuming the entire Render request window
     with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client) as mock_client_cls:
         run_coro(ask_gemini(
             api_key="mock-key-123",
@@ -681,16 +686,153 @@ def test_13_timeout_cache_ttl_and_alignment():
         ))
         init_kwargs = mock_client_cls.call_args.kwargs
         sdk_timeout_ms = init_kwargs["http_options"].timeout
-        assert sdk_timeout_ms == 35000, f"Expected SDK timeout 35000ms, got {sdk_timeout_ms}"
-
-        import inspect
-        source = inspect.getsource(ask_gemini)
-        assert "timeout=40.0" in source, "Outer asyncio timeout of 40.0s missing!"
-        buffer_seconds = 40.0 - (sdk_timeout_ms / 1000.0)
-        assert buffer_seconds >= 3.0, f"Timeout cushion too small: {buffer_seconds}s"
-        print(f"  ✓ Part D: Timeout alignment verified: SDK transport {sdk_timeout_ms}ms, outer deadline 40.0s (buffer: {buffer_seconds}s).", flush=True)
+        assert sdk_timeout_ms == SDK_CLIENT_TIMEOUT_MS, f"Expected SDK timeout {SDK_CLIENT_TIMEOUT_MS}ms, got {sdk_timeout_ms}"
+        assert TOTAL_GEMINI_DEADLINE_SECONDS <= 45.0, f"Total deadline too high for Render: {TOTAL_GEMINI_DEADLINE_SECONDS}s"
+        assert MODEL_TIMEOUT_BUDGETS["gemini-3.8-flash"] == 15.0
+        assert MODEL_TIMEOUT_BUDGETS["gemini-3.5-flash-lite"] == 10.0
+        print(f"  ✓ Part D: Timeout alignment verified: SDK transport {sdk_timeout_ms}ms, total deadline {TOTAL_GEMINI_DEADLINE_SECONDS}s.", flush=True)
 
     _unavailable_models.clear()
+
+
+def test_14_production_observability_and_fallback_budget():
+    print("\n[Test 14] Testing Production Observability, Structured Logging & Timeout Budget...", flush=True)
+
+    import logging
+
+    class LogCaptureHandler(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.records: list[logging.LogRecord] = []
+
+        def emit(self, record):
+            self.records.append(record)
+
+    chat_logger = logging.getLogger("pathify.chat")
+    handler = LogCaptureHandler()
+    chat_logger.addHandler(handler)
+    prev_level = chat_logger.level
+    chat_logger.setLevel(logging.INFO)
+
+    try:
+        # Part A: Successful Flash-Lite attempt produces structured INFO logs with duration, chars, modelName
+        _unavailable_models.clear()
+        err_timeout = asyncio.TimeoutError()
+        mock_success_lite = MagicMock()
+        mock_success_lite.text = "Here is an ultra-fast response from Gemini 3.5 Flash Lite."
+        mock_success_lite.candidates = []
+
+        mock_client = MagicMock()
+        # Primary times out, secondary times out, Flash-Lite succeeds
+        mock_client.aio.models.generate_content = AsyncMock(side_effect=[err_timeout, err_timeout, mock_success_lite])
+
+        with patch("backend.app.services.chat_service.get_api_key", return_value="valid-mock-key"):
+            with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+                res = run_coro(process_chat_message(
+                    message="SENSITIVE_USER_QUERY_DO_NOT_LEAK",
+                    history=[],
+                ))
+
+                assert res.mode == "ai_model", f"Expected mode 'ai_model', got {res.mode}"
+                assert res.modelName == "Gemini 3.5 Flash Lite", f"Expected 'Gemini 3.5 Flash Lite', got {res.modelName}"
+                assert "Gemini 3.5 Flash Lite" in res.reply
+
+                messages = [r.getMessage() for r in handler.records]
+
+                # Verify attempt started logs
+                assert any("Gemini model attempt started: model='gemini-3.8-flash'" in m for m in messages)
+                assert any("Gemini model attempt started: model='gemini-3.5-flash'" in m for m in messages)
+                assert any("Gemini model attempt started: model='gemini-3.5-flash-lite'" in m for m in messages)
+
+                # Verify success log for Flash-Lite
+                success_logs = [m for m in messages if "Gemini model successfully generated response" in m]
+                assert len(success_logs) == 1
+                assert "gemini-3.5-flash-lite" in success_logs[0]
+                assert "duration_ms=" in success_logs[0]
+                assert "output_chars=" in success_logs[0]
+
+                # Verify final completed chat response log
+                completed_logs = [m for m in messages if "Completed chat response" in m]
+                assert len(completed_logs) == 1
+                assert "mode='ai_model'" in completed_logs[0]
+                assert "modelName='Gemini 3.5 Flash Lite'" in completed_logs[0]
+
+                # Privacy check: prompt and api key must never appear in logs
+                for m in messages:
+                    assert "SENSITIVE_USER_QUERY_DO_NOT_LEAK" not in m, f"User prompt leaked in logs: {m}"
+                    assert "valid-mock-key" not in m, f"API key leaked in logs: {m}"
+
+                print("  ✓ Part A: Successful Flash-Lite generated structured INFO logs with model, duration, and ai_model mode.", flush=True)
+
+        # Part B: Cooldown skip produces WARNING log
+        handler.records.clear()
+        _unavailable_models.clear()
+        _unavailable_models.add_transient("gemini-3.8-flash", ttl_seconds=60.0)
+
+        mock_client.aio.models.generate_content.reset_mock()
+        mock_client.aio.models.generate_content.side_effect = [mock_success_lite]
+
+        with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+            reply, model = run_coro(ask_gemini(
+                api_key="mock-key",
+                prompt="Hello",
+                history=[],
+            ))
+            messages = [r.getMessage() for r in handler.records]
+            assert any("Skipping configured model 'gemini-3.8-flash' due to active cooldown cache" in m for m in messages)
+            print("  ✓ Part B: Skipping cooled-down model produced explicit WARNING log with remaining cooldown seconds.", flush=True)
+
+        # Part C: Expert fallback logging when all models fail
+        handler.records.clear()
+        _unavailable_models.clear()
+        mock_client.aio.models.generate_content.reset_mock()
+        mock_client.aio.models.generate_content.side_effect = [err_timeout, err_timeout, err_timeout, err_timeout]
+
+        with patch("backend.app.services.chat_service.get_api_key", return_value="valid-mock-key"):
+            with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+                res_fallback = run_coro(process_chat_message(
+                    message="Roadmap",
+                    history=[],
+                ))
+                assert res_fallback.mode == "expert_rules"
+                messages = [r.getMessage() for r in handler.records]
+                assert any("All candidate Gemini models exhausted or failed" in m for m in messages)
+                assert any("All models failed. Activating Expert Rules Engine." in m for m in messages)
+                assert any("Completed chat response: mode='expert_rules'" in m for m in messages)
+                print("  ✓ Part C: Expert fallback activation logged WARNING and final mode='expert_rules'.", flush=True)
+
+        # Part D: Total request deadline halts model progression before exhausting Render window
+        handler.records.clear()
+        _unavailable_models.clear()
+        mock_client.aio.models.generate_content.reset_mock()
+        mock_client.aio.models.generate_content.side_effect = [err_timeout, err_timeout, err_timeout]
+
+        simulated_time = 100.0
+
+        def advancing_time():
+            nonlocal simulated_time
+            t = simulated_time
+            simulated_time += 20.0  # Advances 20s each time time.time() is queried
+            return t
+
+        with patch("backend.app.services.chat_service.time.time", side_effect=advancing_time):
+            with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+                try:
+                    run_coro(ask_gemini(
+                        api_key="mock-key",
+                        prompt="Hello",
+                        history=[],
+                    ))
+                except RuntimeError:
+                    pass
+                messages = [r.getMessage() for r in handler.records]
+                assert any("Gemini total request deadline reached" in m for m in messages)
+                print("  ✓ Part D: Total request deadline safely halts model attempts before Render proxy timeout.", flush=True)
+
+    finally:
+        chat_logger.removeHandler(handler)
+        chat_logger.setLevel(prev_level)
+        _unavailable_models.clear()
 
 
 def run_all_tests():
@@ -711,9 +853,10 @@ def run_all_tests():
     test_11_context_injection_in_gemini_prompt()
     test_12_infer_target_role_priority_and_fallbacks()
     test_13_timeout_cache_ttl_and_alignment()
+    test_14_production_observability_and_fallback_budget()
 
     print("\n" + "=" * 75, flush=True)
-    print(">>> ALL 13 GEMINI CONFIGURATION & CAREER INTELLIGENCE TESTS PASSED! <<<", flush=True)
+    print(">>> ALL 14 GEMINI CONFIGURATION & CAREER INTELLIGENCE TESTS PASSED! <<<", flush=True)
     print("=" * 75, flush=True)
 
 

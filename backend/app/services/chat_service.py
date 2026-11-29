@@ -13,6 +13,8 @@ from backend.app.config import app_settings
 from backend.app.schemas.chat import ChatMessage, ChatResponse
 
 logger = logging.getLogger("pathify.chat")
+if logger.level == logging.NOTSET or logger.level > logging.INFO:
+    logger.setLevel(logging.INFO)
 
 SYSTEM_INSTRUCTION = (
     "You are Pathify-AI, an expert Principal AI Career Mentor, Senior Technical Interview Coach, and Engineering Roadmap Architect.\n"
@@ -453,6 +455,17 @@ SUPPORTED_GEMINI_MODELS = (
     "gemini-3.1-flash-lite",  # Fallback Flash-lite model
 )
 
+# Timeout budget configuration (seconds) to prevent cumulative Render proxy timeouts
+TOTAL_GEMINI_DEADLINE_SECONDS = 38.0
+MODEL_TIMEOUT_BUDGETS: dict[str, float] = {
+    "gemini-3.8-flash": 15.0,
+    "gemini-3.5-flash": 12.0,
+    "gemini-3.5-flash-lite": 10.0,
+    "gemini-3.1-flash-lite": 8.0,
+}
+DEFAULT_MODEL_TIMEOUT = 12.0
+SDK_CLIENT_TIMEOUT_MS = 15000  # Transport socket timeout for Google GenAI SDK (15.0s)
+
 
 def is_model_unavailable_error(err: Exception) -> bool:
     """Detects whether an error specifically indicates that the requested model is not found, unsupported, or temporarily overloaded (503 high demand)."""
@@ -533,7 +546,7 @@ async def ask_gemini(
     """
     client = genai.Client(
         api_key=api_key,
-        http_options=types.HttpOptions(timeout=35000),
+        http_options=types.HttpOptions(timeout=SDK_CLIENT_TIMEOUT_MS),
     )
 
     # Infer target role and academic background across current prompt and multi-turn history
@@ -561,30 +574,66 @@ async def ask_gemini(
         max_output_tokens=3500,  # Ample token budget for comprehensive, month-by-month roadmaps & blueprints
     )
 
-    # Determine candidate model hierarchy avoiding known unavailable models
+    # Determine candidate model hierarchy, logging any models skipped due to active cooldown
     models_to_try: list[str] = []
     if preferred_model and preferred_model.strip():
         p = preferred_model.strip()
-        if p not in _unavailable_models:
+        if p in _unavailable_models:
+            rem = _unavailable_models.remaining_cooldown(p)
+            logger.warning(
+                f"[Chatbot] Skipping preferred model '{p}' due to active cooldown cache (remaining: {rem:.1f}s)."
+            )
+        else:
             models_to_try.append(p)
 
     configured_model = getattr(app_settings, "gemini_model", "gemini-3.8-flash").strip()
-    if configured_model and configured_model not in models_to_try and configured_model not in _unavailable_models:
-        models_to_try.append(configured_model)
+    if configured_model and configured_model not in models_to_try:
+        if configured_model in _unavailable_models:
+            rem = _unavailable_models.remaining_cooldown(configured_model)
+            logger.warning(
+                f"[Chatbot] Skipping configured model '{configured_model}' due to active cooldown cache (remaining: {rem:.1f}s)."
+            )
+        else:
+            models_to_try.append(configured_model)
 
     for fallback in SUPPORTED_GEMINI_MODELS:
-        if fallback not in models_to_try and fallback not in _unavailable_models:
-            models_to_try.append(fallback)
+        if fallback not in models_to_try:
+            if fallback in _unavailable_models:
+                rem = _unavailable_models.remaining_cooldown(fallback)
+                logger.warning(
+                    f"[Chatbot] Skipping fallback model '{fallback}' due to active cooldown cache (remaining: {rem:.1f}s)."
+                )
+            else:
+                models_to_try.append(fallback)
 
     # If all verified models were filtered out by cached errors, reset cache and try supported models
     if not models_to_try:
+        logger.warning("[Chatbot] All candidate models were in cooldown cache. Resetting cache to retry hierarchy.")
         _unavailable_models.clear()
         models_to_try = list(SUPPORTED_GEMINI_MODELS)
 
+    overall_start_time = time.time()
     last_error = None
-    for model_name in models_to_try:
+    for idx, model_name in enumerate(models_to_try, 1):
+        elapsed_overall = time.time() - overall_start_time
+        remaining_budget = TOTAL_GEMINI_DEADLINE_SECONDS - elapsed_overall
+        if remaining_budget < 3.0:
+            logger.warning(
+                f"[Chatbot] Gemini total request deadline reached ({elapsed_overall*1000:.0f}ms elapsed, "
+                f"{remaining_budget*1000:.0f}ms remaining). Halting model attempts to prevent proxy timeout."
+            )
+            break
+
+        model_budget = MODEL_TIMEOUT_BUDGETS.get(model_name, DEFAULT_MODEL_TIMEOUT)
+        attempt_timeout = min(model_budget, remaining_budget)
+
+        logger.info(
+            f"[Chatbot] Gemini model attempt started: model='{model_name}' "
+            f"(attempt {idx}/{len(models_to_try)}, timeout={attempt_timeout:.1f}s, total_elapsed={elapsed_overall*1000:.0f}ms)"
+        )
+
+        attempt_start_time = time.time()
         try:
-            logger.info(f"Querying Gemini model '{model_name}' for career advisory...")
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -597,7 +646,7 @@ async def ask_gemini(
                         contents=contents,
                         config=config,
                     ),
-                    timeout=40.0,
+                    timeout=attempt_timeout,
                 )
             else:
                 response = await client.aio.models.generate_content(
@@ -605,6 +654,8 @@ async def ask_gemini(
                     contents=contents,
                     config=config,
                 )
+
+            duration_ms = (time.time() - attempt_start_time) * 1000.0
 
             text_output = ""
             if response and hasattr(response, "text") and response.text:
@@ -617,10 +668,16 @@ async def ask_gemini(
 
             if text_output:
                 clean_name = model_name.replace("gemini-", "").replace("-", " ").title()
-                return text_output, f"Gemini {clean_name}"
+                display_name = f"Gemini {clean_name}"
+                logger.info(
+                    f"[Chatbot] Gemini model successfully generated response: model='{model_name}', "
+                    f"duration_ms={duration_ms:.1f}ms, output_chars={len(text_output)}"
+                )
+                return text_output, display_name
 
         except Exception as err:
             last_error = err
+            duration_ms = (time.time() - attempt_start_time) * 1000.0
             if is_model_unavailable_error(err):
                 # Distinguish permanent (404 / unsupported) from transient capacity (503 high demand spike)
                 code = getattr(err, "code", None)
@@ -637,34 +694,44 @@ async def ask_gemini(
                 if is_perm:
                     _unavailable_models.add_permanent(model_name)
                     logger.warning(
-                        f"Model '{model_name}' permanently unavailable ({type(err).__name__}: {code}). "
-                        "Cached permanently for process. Switching to next fallback model..."
+                        f"[Chatbot] Model '{model_name}' permanently unavailable ({type(err).__name__}: {code}) "
+                        f"after {duration_ms:.1f}ms. Cached permanently. Switching to next fallback model..."
                     )
                 else:
                     _unavailable_models.add_transient(model_name, ttl_seconds=120.0)
                     logger.warning(
-                        f"Model '{model_name}' temporarily unavailable (503 high demand). "
-                        "Cached with 120s cooldown. Switching to next fallback model..."
+                        f"[Chatbot] Model '{model_name}' temporarily unavailable (503 ServerError) "
+                        f"after {duration_ms:.1f}ms. Cached with 120s cooldown. Switching to next fallback model..."
                     )
                 continue
             elif is_auth_error(err):
-                logger.warning(f"Gemini authentication failed on model '{model_name}': {err}")
+                logger.warning(
+                    f"[Chatbot] Gemini authentication failed on model '{model_name}' after {duration_ms:.1f}ms: {err}"
+                )
                 raise
             elif is_rate_limit_error(err):
-                logger.warning(f"Gemini quota/rate limit reached on model '{model_name}': {err}")
+                logger.warning(
+                    f"[Chatbot] Gemini quota/rate limit reached on model '{model_name}' after {duration_ms:.1f}ms: {err}"
+                )
                 raise
             elif is_timeout_error(err):
                 # Model timed out: cache with 120s cooldown so transient network/server delays do not disable the model permanently
                 _unavailable_models.add_transient(model_name, ttl_seconds=120.0)
                 logger.warning(
-                    f"Model '{model_name}' timed out ({type(err).__name__}). "
-                    "Cached with 120s cooldown. Switching to next fallback model..."
+                    f"[Chatbot] Model '{model_name}' timed out ({type(err).__name__}) "
+                    f"after {duration_ms:.1f}ms. Cached with 120s cooldown. Switching to next fallback model..."
                 )
                 continue
             else:
-                logger.warning(f"Error querying Gemini model '{model_name}': {type(err).__name__} - {err}")
+                logger.warning(
+                    f"[Chatbot] Error querying Gemini model '{model_name}' after {duration_ms:.1f}ms: {type(err).__name__} - {err}"
+                )
                 raise
 
+    total_elapsed_ms = (time.time() - overall_start_time) * 1000.0
+    logger.warning(
+        f"[Chatbot] All candidate Gemini models exhausted or failed after {total_elapsed_ms:.1f}ms. Last error: {last_error}"
+    )
     raise RuntimeError(f"All candidate Gemini models failed: {last_error}")
 
 
@@ -1131,6 +1198,7 @@ async def process_chat_message(
     message: str, history: List[ChatMessage], context_role_id: str | None = None
 ) -> ChatResponse:
     """Processes user chat message with real Gemini AI or rule-based expert mode."""
+    req_start_time = time.time()
     gemini_key = get_api_key("GEMINI_API_KEY")
     if gemini_key:
         try:
@@ -1140,6 +1208,11 @@ async def process_chat_message(
                 history=history,
                 context_role_id=context_role_id,
             )
+            duration_ms = (time.time() - req_start_time) * 1000.0
+            logger.info(
+                f"[Chatbot] Completed chat response: mode='ai_model', modelName='{model_display_name}', "
+                f"duration_ms={duration_ms:.1f}ms"
+            )
             followups = generate_followup_suggestions(message, context_role_id)
             return ChatResponse(
                 reply=reply_text,
@@ -1148,9 +1221,10 @@ async def process_chat_message(
                 modelName=model_display_name,
             )
         except Exception as err:
-            # Never expose API key in logs
+            duration_ms = (time.time() - req_start_time) * 1000.0
             logger.warning(
-                f"Gemini API invocation failed ({type(err).__name__}). Falling back to expert rules engine: {err}"
+                f"[Chatbot] Gemini API invocation failed ({type(err).__name__}) after {duration_ms:.1f}ms. "
+                f"All models failed. Activating Expert Rules Engine."
             )
             fallback_reply, fallback_suggestions = rule_based_career_advisor(message, history, context_role_id)
 
@@ -1179,6 +1253,11 @@ async def process_chat_message(
                 "*(Pathify Offline Career Intelligence Engine — Offline Advisory Mode)*\n\n", ""
             )
 
+            logger.info(
+                f"[Chatbot] Completed chat response: mode='expert_rules', modelName='{model_label}', "
+                f"duration_ms={duration_ms:.1f}ms"
+            )
+
             return ChatResponse(
                 reply=friendly_notice + clean_fallback,
                 suggestedQuestions=fallback_suggestions,
@@ -1186,7 +1265,12 @@ async def process_chat_message(
                 modelName=model_label,
             )
 
+    duration_ms = (time.time() - req_start_time) * 1000.0
     reply, suggestions = rule_based_career_advisor(message, history, context_role_id)
+    logger.info(
+        f"[Chatbot] Completed chat response: mode='expert_rules', "
+        f"modelName='Pathify Career Intelligence Engine (Expert Mode)', duration_ms={duration_ms:.1f}ms"
+    )
     return ChatResponse(
         reply=reply,
         suggestedQuestions=suggestions,
