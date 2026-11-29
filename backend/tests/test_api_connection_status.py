@@ -77,9 +77,11 @@ def test_js_determine_api_base_logic():
     assert match, "Could not extract determineApiBase implementation"
     fn_body = match.group(1)
 
-    # Verification of port 8000 handling
+    # Verification of port 8000 and Vercel handling
     assert "8000" in fn_body, "determineApiBase must detect or support port 8000"
     assert "127.0.0.1:8000" in fn_body or "localhost:8000" in fn_body, "Fallback / Live Server default must point to port 8000"
+    assert "vercel.app" in fn_body, "determineApiBase must detect Vercel domain"
+    assert "https://pathify-ai.onrender.com" in fn_body, "determineApiBase on Vercel must point to Render backend"
 
     # Simulate environment behaviors using Python-based logic emulator of determineApiBase
     def simulate_determine_api_base(protocol, hostname, port, origin):
@@ -89,6 +91,8 @@ def test_js_determine_api_base_logic():
                     return origin
                 # Live Server or dev server
                 return "http://127.0.0.1:8000"
+            if hostname == "vercel.app" or hostname.endswith(".vercel.app"):
+                return "https://pathify-ai.onrender.com"
             return origin
         # file:// or default
         return "http://127.0.0.1:8000"
@@ -107,8 +111,11 @@ def test_js_determine_api_base_logic():
     assert simulate_determine_api_base("http:", "localhost", "5000", "http://localhost:5000") == "http://localhost:5000"
     # Case 7: Production Render domain
     assert simulate_determine_api_base("https:", "pathify-ai.onrender.com", "", "https://pathify-ai.onrender.com") == "https://pathify-ai.onrender.com"
+    # Case 8: Deployed Vercel domain
+    assert simulate_determine_api_base("https:", "pathify-ai.vercel.app", "", "https://pathify-ai.vercel.app") == "https://pathify-ai.onrender.com"
+    assert simulate_determine_api_base("https:", "pathify-ai-preview-abc.vercel.app", "", "https://pathify-ai-preview-abc.vercel.app") == "https://pathify-ai.onrender.com"
 
-    print("  ✓ determineApiBase logic handles file://, Live Server 5500/5501, port 8000, 5000, and production.")
+    print("  ✓ determineApiBase logic handles Vercel domain, file://, Live Server 5500/5501, port 8000, 5000, and production.")
 
 
 def test_js_health_indicator_states():

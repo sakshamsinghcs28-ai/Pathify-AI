@@ -208,14 +208,15 @@ function getTabDisplayName(tab) {
 }
 
 // Determine API Base URL intelligently:
-// - If loaded over HTTP/HTTPS in a browser on a backend port (8000 or 5000) or production domain, use window.location.origin.
+// - On the deployed Vercel domain (e.g. *.vercel.app), point API_BASE to https://pathify-ai.onrender.com.
+// - If loaded over HTTP/HTTPS in a browser on a backend port (8000 or 5000) or unified origin, use window.location.origin.
 // - If loaded from a separate frontend dev server (e.g. VS Code Live Server on 5500, 5501, 3000, 5173, etc.), default to FastAPI backend on 8000.
 // - If loaded via file:// protocol or non-browser, default to FastAPI backend on http://127.0.0.1:8000.
 function determineApiBase() {
   if (typeof window !== "undefined" && window.location) {
     const protocol = window.location.protocol;
     if (protocol === "http:" || protocol === "https:") {
-      const hostname = window.location.hostname;
+      const hostname = window.location.hostname || "";
       const port = window.location.port;
 
       // Local loopback hostnames
@@ -227,6 +228,11 @@ function determineApiBase() {
         // If served by VS Code Live Server (port 5500, 5501, etc.) or another dev server,
         // point to the FastAPI backend running on port 8000
         return "http://127.0.0.1:8000";
+      }
+
+      // Deployed on Vercel: forward API requests to the Render backend
+      if (hostname === "vercel.app" || hostname.endsWith(".vercel.app")) {
+        return "https://pathify-ai.onrender.com";
       }
 
       // Production or remote domain (e.g. Render, custom domain)
@@ -535,10 +541,12 @@ async function checkHealth() {
     candidates.push(API_BASE.trim());
   }
 
-  // 2. window.location origin if HTTP/HTTPS
+  // 2. window.location origin if HTTP/HTTPS (skip when hosted on static hosts like Vercel)
   if (typeof window !== "undefined" && window.location && window.location.origin) {
     const protocol = window.location.protocol;
-    if (protocol === "http:" || protocol === "https:") {
+    const hostname = window.location.hostname || "";
+    const isVercel = hostname === "vercel.app" || hostname.endsWith(".vercel.app");
+    if ((protocol === "http:" || protocol === "https:") && !isVercel) {
       candidates.push(window.location.origin);
     }
   }
