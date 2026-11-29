@@ -1570,18 +1570,61 @@ async function confirmSaveProfile() {
 // -------------------------------------------------------------
 // AI Career Chatbot Logic
 // -------------------------------------------------------------
+function showThinkingIndicator() {
+  const container = document.getElementById("chat-messages");
+  if (!container) return;
+  removeThinkingIndicator();
+
+  const indicator = document.createElement("div");
+  indicator.id = "chat-thinking-indicator";
+  indicator.className = "flex items-start gap-3 max-w-2xl animate-fade-in";
+  indicator.innerHTML = `
+    <div class="w-8 h-8 rounded-lg bg-cyan-600 flex items-center justify-center shrink-0 shadow-sm">
+      <i data-lucide="bot" class="w-4 h-4 text-white animate-pulse"></i>
+    </div>
+    <div class="bg-slate-800/80 border border-slate-700/60 rounded-2xl rounded-tl-none p-4 text-sm text-slate-200 leading-relaxed shadow-sm flex items-center gap-3">
+      <span class="font-medium text-slate-300 thinking-text">Pathify AI is thinking...</span>
+      <span class="chat-typing-dots inline-flex items-center gap-1">
+        <span class="dot dot-1"></span>
+        <span class="dot dot-2"></span>
+        <span class="dot dot-3"></span>
+      </span>
+    </div>`;
+
+  container.appendChild(indicator);
+  container.scrollTop = container.scrollHeight;
+  if (window.lucide) lucide.createIcons();
+}
+
+function removeThinkingIndicator() {
+  const existing = document.getElementById("chat-thinking-indicator");
+  if (existing) {
+    existing.remove();
+  }
+}
+
 async function handleChatSubmit(e) {
   e.preventDefault();
   const input = document.getElementById("chat-input");
   const msg = input.value.trim();
   if (!msg) return;
 
+  const btn = document.getElementById("chat-send-btn");
+  // Prevent duplicate submissions if already sending
+  if (btn && btn.disabled) return;
+
   input.value = "";
   appendChatMessage("user", msg);
 
-  // Disable send button while answering
-  const btn = document.getElementById("chat-send-btn");
-  btn.disabled = true;
+  // Disable send button and input while response is being generated
+  if (btn) {
+    btn.disabled = true;
+    btn.classList.add("opacity-60", "cursor-not-allowed");
+  }
+  input.disabled = true;
+
+  // Immediately display thinking indicator
+  showThinkingIndicator();
 
   try {
     const res = await fetch(`${API_BASE}/api/chat`, {
@@ -1596,12 +1639,14 @@ async function handleChatSubmit(e) {
     });
 
     if (res.status === 401) {
+      removeThinkingIndicator();
       handleUnauthorized();
       return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
 
     const data = await res.json();
+    removeThinkingIndicator();
     appendChatMessage("assistant", data.reply, data.suggestedQuestions);
 
     if (data.modelName) {
@@ -1612,18 +1657,28 @@ async function handleChatSubmit(e) {
     state.chatHistory.push({ role: "assistant", content: data.reply });
   } catch (err) {
     console.error("Chat error", err);
+    removeThinkingIndicator();
     appendChatMessage(
       "assistant",
       "I am currently experiencing a connection hiccup with the advisor service. Please try asking again in a moment."
     );
   } finally {
-    btn.disabled = false;
+    removeThinkingIndicator();
+    if (btn) {
+      btn.disabled = false;
+      btn.classList.remove("opacity-60", "cursor-not-allowed");
+    }
+    input.disabled = false;
+    input.focus();
   }
 }
 
 function sendQuickPrompt(promptText) {
-  document.getElementById("chat-input").value = promptText;
-  document.getElementById("chat-send-btn").click();
+  const btn = document.getElementById("chat-send-btn");
+  if (btn && btn.disabled) return;
+  const input = document.getElementById("chat-input");
+  if (input) input.value = promptText;
+  if (btn) btn.click();
 }
 
 function appendChatMessage(role, text, suggestions = []) {
@@ -1658,8 +1713,10 @@ function appendChatMessage(role, text, suggestions = []) {
         <div class="mt-3 pt-3 border-t border-slate-700/60 flex flex-wrap gap-1.5">
           ${suggestions
             .map(
-              (s) =>
-                `<button onclick="sendQuickPrompt('${s}')" class="text-xs px-2.5 py-1 rounded-lg bg-slate-700/80 hover:bg-slate-600 text-indigo-300 transition text-left">${s}</button>`
+              (s) => {
+                const escaped = s.replace(/'/g, "\\'");
+                return `<button onclick="sendQuickPrompt('${escaped}')" class="text-xs px-2.5 py-1 rounded-lg bg-slate-700/80 hover:bg-slate-600 text-indigo-300 transition text-left">${s}</button>`;
+              }
             )
             .join("")}
         </div>`;

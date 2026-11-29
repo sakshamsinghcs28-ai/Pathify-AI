@@ -135,6 +135,45 @@ body, header, nav, main, section, div, button, input, select, textarea, form, sp
   animation: fadeIn 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* ChatGPT-Style Thinking Indicator Animation */
+.chat-typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chat-typing-dots .dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: #22d3ee;
+  display: inline-block;
+  animation: chatDotBounce 1.4s infinite ease-in-out both;
+}
+
+.chat-typing-dots .dot-1 {
+  animation-delay: -0.32s;
+}
+
+.chat-typing-dots .dot-2 {
+  animation-delay: -0.16s;
+}
+
+.chat-typing-dots .dot-3 {
+  animation-delay: 0s;
+}
+
+@keyframes chatDotBounce {
+  0%, 80%, 100% {
+    transform: scale(0.6);
+    opacity: 0.35;
+  }
+  40% {
+    transform: scale(1.15);
+    opacity: 1;
+  }
+}
+
 /* Custom Auth Card Accents */
 .auth-input-valid {
   border-color: #10b981 !important;
@@ -775,6 +814,20 @@ html.light #chat-send-btn {
 
 html.light #chat-send-btn:hover {
   background-color: #4A36D4 !important;
+}
+
+/* Thinking Indicator - Light Mode */
+html.light #chat-thinking-indicator .bg-slate-800\/80 {
+  background-color: #F5F7FB !important;
+  border-color: #DCE3EE !important;
+}
+
+html.light #chat-thinking-indicator .thinking-text {
+  color: #334155 !important;
+}
+
+html.light .chat-typing-dots .dot {
+  background-color: #5B45E8 !important;
 }
 
 /* 11. Split Auth View (Login & Registration) */
