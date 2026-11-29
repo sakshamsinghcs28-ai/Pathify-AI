@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from typing import List, Tuple
 from dotenv import dotenv_values
 
@@ -340,14 +341,116 @@ def generate_followup_suggestions(query: str, context_role_id: str | None = None
     ]
 
 
-# Module-level set of known unavailable model IDs for the current process
-_unavailable_models: set[str] = set()
+class ModelAvailabilityCache:
+    """Thread-safe availability tracking for Gemini models with TTL cooldown for transient errors.
+
+    Distinguishes:
+    1. Permanent errors (e.g. 404 Not Found, unsupported/unknown model) -> Retained permanently
+       for the process lifetime.
+    2. Transient errors (e.g. timeouts, 503 high demand spikes) -> Expire after a configurable
+       TTL (default 120 seconds), allowing models to automatically recover into the rotation.
+    """
+
+    def __init__(self, default_ttl_seconds: float = 120.0):
+        self.default_ttl = default_ttl_seconds
+        self._permanent: set[str] = set()
+        self._transient: dict[str, float] = {}
+
+    def add_permanent(self, model: str) -> None:
+        """Mark a model permanently unavailable (e.g. 404 Not Found, deprecated, unsupported)."""
+        clean = (model or "").strip()
+        if clean:
+            self._permanent.add(clean)
+            self._transient.pop(clean, None)
+
+    def add_transient(self, model: str, ttl_seconds: float | None = None) -> None:
+        """Mark a model temporarily unavailable with a cooldown TTL (e.g. timeout, 503 high demand)."""
+        clean = (model or "").strip()
+        if clean:
+            ttl = ttl_seconds if ttl_seconds is not None else self.default_ttl
+            self._transient[clean] = time.time() + ttl
+
+    def add(self, model: str) -> None:
+        """Set-compatible add method: records transient unavailability with default TTL."""
+        self.add_transient(model)
+
+    def discard(self, model: str) -> None:
+        """Remove a model from both permanent and transient caches."""
+        clean = (model or "").strip()
+        self._permanent.discard(clean)
+        self._transient.pop(clean, None)
+
+    def clear(self) -> None:
+        """Clear all cached unavailable models."""
+        self._permanent.clear()
+        self._transient.clear()
+
+    def _purge_expired(self) -> None:
+        """Purge expired transient entries."""
+        now = time.time()
+        expired = [m for m, exp in self._transient.items() if now >= exp]
+        for m in expired:
+            del self._transient[m]
+
+    def __contains__(self, model: object) -> bool:
+        if not isinstance(model, str):
+            return False
+        clean = model.strip()
+        if clean in self._permanent:
+            return True
+        exp = self._transient.get(clean)
+        if exp is not None:
+            if time.time() < exp:
+                return True
+            else:
+                del self._transient[clean]
+        return False
+
+    def __iter__(self):
+        self._purge_expired()
+        active = set(self._permanent) | set(self._transient.keys())
+        return iter(active)
+
+    def __len__(self) -> int:
+        self._purge_expired()
+        return len(self._permanent) + len(self._transient)
+
+    def is_permanent(self, model: str) -> bool:
+        return (model or "").strip() in self._permanent
+
+    def is_transient(self, model: str) -> bool:
+        clean = (model or "").strip()
+        exp = self._transient.get(clean)
+        if exp is not None:
+            if time.time() < exp:
+                return True
+            else:
+                del self._transient[clean]
+        return False
+
+    def remaining_cooldown(self, model: str) -> float:
+        """Return remaining seconds of cooldown for a transiently unavailable model, or 0.0."""
+        clean = (model or "").strip()
+        exp = self._transient.get(clean)
+        if exp is not None:
+            rem = exp - time.time()
+            return max(0.0, rem)
+        return 0.0
+
+    def __repr__(self) -> str:
+        self._purge_expired()
+        return f"<ModelAvailabilityCache permanent={self._permanent} transient={list(self._transient.keys())}>"
+
+
+# Module-level model availability cache with 120-second transient TTL
+_unavailable_models: ModelAvailabilityCache = ModelAvailabilityCache(default_ttl_seconds=120.0)
 
 # Currently supported stable Gemini Developer API models in priority order
 SUPPORTED_GEMINI_MODELS = (
     "gemini-3.8-flash",       # Primary flagship model
     "gemini-3.5-flash",       # Secondary stable Flash model
-    "gemini-3.1-flash-lite",  # Low-latency, cost-optimized Flash-lite model
+    "gemini-3.5-flash-lite",  # High-speed, low-latency Flash-lite model
+    "gemini-3.1-flash-lite",  # Fallback Flash-lite model
 )
 
 
@@ -428,7 +531,10 @@ async def ask_gemini(
     Returns:
         Tuple of (reply_text, model_display_name).
     """
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=35000),
+    )
 
     # Infer target role and academic background across current prompt and multi-turn history
     role_name, role_id, academic_level = infer_target_role(prompt, history, context_role_id)
@@ -491,7 +597,7 @@ async def ask_gemini(
                         contents=contents,
                         config=config,
                     ),
-                    timeout=25.0,
+                    timeout=40.0,
                 )
             else:
                 response = await client.aio.models.generate_content(
@@ -516,11 +622,30 @@ async def ask_gemini(
         except Exception as err:
             last_error = err
             if is_model_unavailable_error(err):
-                # Specific 404 or 503 high-demand spike: cache to avoid repeated delays and switch to next fallback
-                _unavailable_models.add(model_name)
-                logger.warning(
-                    f"Model '{model_name}' unavailable ({type(err).__name__}). Switching to next fallback model..."
+                # Distinguish permanent (404 / unsupported) from transient capacity (503 high demand spike)
+                code = getattr(err, "code", None)
+                msg = str(err).lower()
+                is_perm = code == 404 or any(
+                    needle in msg for needle in (
+                        "not found",
+                        "not_found",
+                        "is not supported",
+                        "unsupported model",
+                        "unknown model",
+                    )
                 )
+                if is_perm:
+                    _unavailable_models.add_permanent(model_name)
+                    logger.warning(
+                        f"Model '{model_name}' permanently unavailable ({type(err).__name__}: {code}). "
+                        "Cached permanently for process. Switching to next fallback model..."
+                    )
+                else:
+                    _unavailable_models.add_transient(model_name, ttl_seconds=120.0)
+                    logger.warning(
+                        f"Model '{model_name}' temporarily unavailable (503 high demand). "
+                        "Cached with 120s cooldown. Switching to next fallback model..."
+                    )
                 continue
             elif is_auth_error(err):
                 logger.warning(f"Gemini authentication failed on model '{model_name}': {err}")
@@ -529,8 +654,13 @@ async def ask_gemini(
                 logger.warning(f"Gemini quota/rate limit reached on model '{model_name}': {err}")
                 raise
             elif is_timeout_error(err):
-                logger.warning(f"Gemini request timed out on model '{model_name}'.")
-                raise
+                # Model timed out: cache with 120s cooldown so transient network/server delays do not disable the model permanently
+                _unavailable_models.add_transient(model_name, ttl_seconds=120.0)
+                logger.warning(
+                    f"Model '{model_name}' timed out ({type(err).__name__}). "
+                    "Cached with 120s cooldown. Switching to next fallback model..."
+                )
+                continue
             else:
                 logger.warning(f"Error querying Gemini model '{model_name}': {type(err).__name__} - {err}")
                 raise

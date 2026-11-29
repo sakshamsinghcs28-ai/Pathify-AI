@@ -11,7 +11,9 @@ Covers:
 8. Existing chatbot endpoint test (/api/chat schema compliance, authentication check).
 9. Context-specific follow-up questions & domain rule-based advisor.
 """
+import asyncio
 import sys
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,6 +26,7 @@ from backend.app.config import app_settings
 from backend.app.schemas.chat import ChatMessage, ChatRequest, ChatResponse
 from backend.app.services.chat_service import (
     SUPPORTED_GEMINI_MODELS,
+    ModelAvailabilityCache,
     _unavailable_models,
     infer_target_role,
     sanitize_gemini_history,
@@ -58,7 +61,7 @@ def test_1_primary_model_configuration():
         f"Expected gemini-3.8-flash, got {app_settings.gemini_model}"
     )
 
-    # 2. Verify ask_gemini queries gemini-3.8-flash by default
+    # 2. Verify ask_gemini queries gemini-3.8-flash by default and configures client timeout
     mock_response = MagicMock()
     mock_response.text = "Here is guidance from gemini-3.8-flash."
     mock_response.candidates = []
@@ -66,17 +69,20 @@ def test_1_primary_model_configuration():
     mock_client.aio.models.generate_content = AsyncMock(return_value=mock_response)
 
     _unavailable_models.clear()
-    with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+    with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client) as mock_client_cls:
         reply, model_name = run_coro(ask_gemini(
             api_key="mock-key-123",
             prompt="Hello",
             history=[],
         ))
+        init_kwargs = mock_client_cls.call_args.kwargs
+        assert init_kwargs["http_options"].timeout == 35000, "SDK Client timeout not configured to 35000ms!"
         call_kwargs = mock_client.aio.models.generate_content.call_args.kwargs
         assert call_kwargs["model"] == "gemini-3.8-flash"
         assert "Gemini 3.8 Flash" in model_name
         assert "guidance from gemini-3.8-flash" in reply
         print("  ✓ Primary model gemini-3.8-flash configured and used by default.", flush=True)
+        print("  ✓ SDK Client initialized with HttpOptions(timeout=35000) (staggered with 40.0s outer asyncio deadline).", flush=True)
 
 
 def test_2_fallback_model_selection():
@@ -84,13 +90,17 @@ def test_2_fallback_model_selection():
 
     # 1. Supported models must start with gemini-3.8-flash followed by verified fallbacks
     assert SUPPORTED_GEMINI_MODELS[0] == "gemini-3.8-flash"
-    assert "gemini-3.5-flash" in SUPPORTED_GEMINI_MODELS
-    assert "gemini-3.1-flash-lite" in SUPPORTED_GEMINI_MODELS
+    assert SUPPORTED_GEMINI_MODELS == (
+        "gemini-3.8-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    )
 
     # 2. Retired models must NOT be in the hierarchy
-    for retired in ("gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.0-pro"):
+    for retired in ("gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.0-pro", "gemini-2.5-flash"):
         assert retired not in SUPPORTED_GEMINI_MODELS, f"Retired model {retired} found in hierarchy!"
-    print("  ✓ Fallback hierarchy consists exclusively of currently supported models.", flush=True)
+    print("  ✓ Fallback hierarchy verified: gemini-3.8-flash -> gemini-3.5-flash -> gemini-3.5-flash-lite -> gemini-3.1-flash-lite.", flush=True)
 
 
 def test_3_model_unavailable_404_handling():
@@ -122,8 +132,10 @@ def test_3_model_unavailable_404_handling():
         assert "Gemini 3.5 Flash" in model_name
         # Verify 404 model was cached so it won't be repeatedly retried
         assert "gemini-3.8-flash" in _unavailable_models
+        assert _unavailable_models.is_permanent("gemini-3.8-flash")
+        assert not _unavailable_models.is_transient("gemini-3.8-flash")
         print("  ✓ 404 on initial model successfully triggered fallback to gemini-3.5-flash.", flush=True)
-        print("  ✓ Unavailable model was recorded to avoid repeatedly retrying it.", flush=True)
+        print("  ✓ Unavailable model was permanently recorded to avoid repeatedly retrying it.", flush=True)
 
         # On next call with same preferred model, it should be skipped automatically
         mock_client.aio.models.generate_content.reset_mock()
@@ -187,25 +199,99 @@ def test_5_rate_limit_handling():
             print("  ✓ Rate limit (429) handled immediately without cycling models.", flush=True)
 
 
-def test_6_timeout_handling():
-    print("\n[Test 6] Testing Timeout Handling (No Delayed Model Cycling)...", flush=True)
+def test_6_timeout_and_fallback_advancement():
+    print("\n[Test 6] Testing Timeout & 503 Fallback Model Advancement...", flush=True)
 
-    err_timeout = errors.APIError(504, "Deadline exceeded: request timed out.")
+    _unavailable_models.clear()
+
+    # Part A: Primary model 503 advances to gemini-3.5-flash
+    err_503 = errors.APIError(503, "This model is currently experiencing high demand. Spikes in demand are usually temporary.")
+    mock_success_35 = MagicMock()
+    mock_success_35.text = "Response from gemini-3.5-flash."
+    mock_success_35.candidates = []
+
     mock_client = MagicMock()
-    mock_client.aio.models.generate_content = AsyncMock(side_effect=err_timeout)
+    mock_client.aio.models.generate_content = AsyncMock(side_effect=[err_503, mock_success_35])
 
-    with patch("backend.app.services.chat_service.get_api_key", return_value="timeout-key"):
+    with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+        reply, model_name = run_coro(ask_gemini(
+            api_key="mock-key-123",
+            prompt="Hello",
+            history=[],
+        ))
+        assert "gemini-3.5-flash" in reply
+        assert "Gemini 3.5 Flash" in model_name
+        assert "gemini-3.8-flash" in _unavailable_models
+        assert _unavailable_models.is_transient("gemini-3.8-flash"), "503 should be cached as transient cooldown!"
+        assert not _unavailable_models.is_permanent("gemini-3.8-flash"), "503 must not be permanently cached!"
+        assert mock_client.aio.models.generate_content.call_count == 2
+        print("  ✓ Part A: Primary model 503 (high demand) smoothly advances to secondary model (gemini-3.5-flash).", flush=True)
+
+    _unavailable_models.clear()
+
+    # Part B: Primary model timeout advances to gemini-3.5-flash
+    err_timeout = asyncio.TimeoutError()
+    mock_client.aio.models.generate_content.reset_mock()
+    mock_client.aio.models.generate_content.side_effect = [err_timeout, mock_success_35]
+
+    with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+        reply, model_name = run_coro(ask_gemini(
+            api_key="mock-key-123",
+            prompt="Hello",
+            history=[],
+        ))
+        assert "gemini-3.5-flash" in reply
+        assert "gemini-3.8-flash" in _unavailable_models
+        assert _unavailable_models.is_transient("gemini-3.8-flash"), "Timeout should be cached as transient cooldown!"
+        assert not _unavailable_models.is_permanent("gemini-3.8-flash"), "Timeout must not be permanently cached!"
+        assert mock_client.aio.models.generate_content.call_count == 2
+        print("  ✓ Part B: Primary model timeout smoothly advances to secondary model (gemini-3.5-flash).", flush=True)
+
+    _unavailable_models.clear()
+
+    # Part C: Primary model 503 + Secondary model timeout advances to gemini-3.5-flash-lite
+    # Returns AI response without invoking Expert Rules Engine!
+    mock_success_35_lite = MagicMock()
+    mock_success_35_lite.text = "Ultra-fast response from gemini-3.5-flash-lite."
+    mock_success_35_lite.candidates = []
+
+    mock_client.aio.models.generate_content.reset_mock()
+    mock_client.aio.models.generate_content.side_effect = [err_503, err_timeout, mock_success_35_lite]
+
+    with patch("backend.app.services.chat_service.get_api_key", return_value="valid-test-key"):
         with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
-            res = run_coro(process_chat_message(
+            chat_res = run_coro(process_chat_message(
+                message="Tell me about AI",
+                history=[],
+            ))
+            assert chat_res.mode == "ai_model", f"Expected mode 'ai_model', got {chat_res.mode}"
+            assert chat_res.modelName == "Gemini 3.5 Flash Lite", f"Expected Gemini 3.5 Flash Lite, got {chat_res.modelName}"
+            assert "gemini-3.5-flash-lite" in chat_res.reply
+            assert "gemini-3.8-flash" in _unavailable_models
+            assert "gemini-3.5-flash" in _unavailable_models
+            assert mock_client.aio.models.generate_content.call_count == 3
+            print("  ✓ Part C: Primary 503 + Secondary timeout advances to gemini-3.5-flash-lite without invoking Expert Rules Engine.", flush=True)
+
+    _unavailable_models.clear()
+
+    # Part D: Expert Rules Engine is invoked ONLY after EVERY configured model fails
+    mock_client.aio.models.generate_content.reset_mock()
+    err_504 = errors.APIError(504, "Deadline exceeded: request timed out.")
+    mock_client.aio.models.generate_content.side_effect = [err_503, err_timeout, err_timeout, err_504]
+
+    with patch("backend.app.services.chat_service.get_api_key", return_value="valid-test-key"):
+        with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+            fallback_res = run_coro(process_chat_message(
                 message="Give me an AI roadmap",
                 history=[],
             ))
-            assert mock_client.aio.models.generate_content.call_count == 1
-            assert res.mode == "expert_rules"
-            assert "timed out" in res.reply
-            assert "AI Engineer" in res.reply
-            assert "Timed Out" in res.modelName
-            print("  ✓ Timeout (504) handled cleanly without delaying the response.", flush=True)
+            assert mock_client.aio.models.generate_content.call_count == 4
+            assert fallback_res.mode == "expert_rules"
+            assert "timed out" in fallback_res.reply or "unavailable" in fallback_res.reply
+            assert "AI Engineer" in fallback_res.reply
+            print("  ✓ Part D: Expert Rules Engine is invoked ONLY after all 4 configured models have failed.", flush=True)
+
+    _unavailable_models.clear()
 
 
 def test_7_conversation_history():
@@ -517,6 +603,96 @@ def test_12_infer_target_role_priority_and_fallbacks():
     print("  ✓ 8. Fresh session with no history and no role id resolves to General Tech Career.", flush=True)
 
 
+def test_13_timeout_cache_ttl_and_alignment():
+    print("\n[Test 13] Testing Timeout Cache TTL Expiration & Timeout Alignment...", flush=True)
+
+    # 1. Direct ModelAvailabilityCache tests
+    cache = ModelAvailabilityCache(default_ttl_seconds=120.0)
+
+    # A. Permanent caching (e.g. 404)
+    cache.add_permanent("gemini-unsupported-model")
+    assert "gemini-unsupported-model" in cache
+    assert cache.is_permanent("gemini-unsupported-model")
+    assert not cache.is_transient("gemini-unsupported-model")
+    print("  ✓ Part A: Permanent caching works for unsupported / 404 models.", flush=True)
+
+    # B. Transient cooldown caching (e.g. timeout / 503) with TTL
+    cache.add_transient("gemini-transient-model", ttl_seconds=0.1)
+    assert "gemini-transient-model" in cache
+    assert cache.is_transient("gemini-transient-model")
+    assert not cache.is_permanent("gemini-transient-model")
+    assert cache.remaining_cooldown("gemini-transient-model") > 0.0
+
+    # Wait for TTL to expire
+    time.sleep(0.12)
+    assert "gemini-transient-model" not in cache, "Model did not expire after TTL elapsed!"
+    assert cache.remaining_cooldown("gemini-transient-model") == 0.0
+    print("  ✓ Part B: Transient cooldown expires after TTL; model automatically becomes available again.", flush=True)
+
+    # C. Automatic recovery of timed-out primary model in ask_gemini
+    _unavailable_models.clear()
+    # Put gemini-3.8-flash in transient cooldown with a tiny TTL
+    _unavailable_models.add_transient("gemini-3.8-flash", ttl_seconds=0.1)
+    assert "gemini-3.8-flash" in _unavailable_models
+
+    mock_resp = MagicMock()
+    mock_resp.text = "Success response from recovered model."
+    mock_resp.candidates = []
+    mock_client = MagicMock()
+    mock_client.aio.models.generate_content = AsyncMock(return_value=mock_resp)
+
+    # While cooldown is active, ask_gemini should skip gemini-3.8-flash and use gemini-3.5-flash
+    with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+        reply1, model1 = run_coro(ask_gemini(
+            api_key="mock-key-123",
+            prompt="Hello",
+            history=[],
+        ))
+        call_model1 = mock_client.aio.models.generate_content.call_args.kwargs["model"]
+        assert call_model1 == "gemini-3.5-flash", f"Expected gemini-3.5-flash during cooldown, got {call_model1}"
+        print("  ✓ Part C1: During active cooldown, primary model is bypassed without delay.", flush=True)
+
+    # Sleep past the TTL
+    time.sleep(0.12)
+
+    # After cooldown expires, ask_gemini should automatically attempt gemini-3.8-flash again!
+    mock_client.aio.models.generate_content.reset_mock()
+    with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client):
+        reply2, model2 = run_coro(ask_gemini(
+            api_key="mock-key-123",
+            prompt="Hello",
+            history=[],
+        ))
+        call_model2 = mock_client.aio.models.generate_content.call_args.kwargs["model"]
+        assert call_model2 == "gemini-3.8-flash", f"Expected primary gemini-3.8-flash after cooldown expired, got {call_model2}"
+        print("  ✓ Part C2: After TTL expires, primary model automatically recovers into the candidate rotation.", flush=True)
+
+    _unavailable_models.clear()
+
+    # D. Timeout alignment verification
+    # Inner SDK timeout = 35000ms (35.0s)
+    # Outer asyncio.wait_for = 40.0s
+    # Cushion = 5.0s (>= 3.0s buffer required to allow SDK to report socket timeout)
+    with patch("backend.app.services.chat_service.genai.Client", return_value=mock_client) as mock_client_cls:
+        run_coro(ask_gemini(
+            api_key="mock-key-123",
+            prompt="Hello",
+            history=[],
+        ))
+        init_kwargs = mock_client_cls.call_args.kwargs
+        sdk_timeout_ms = init_kwargs["http_options"].timeout
+        assert sdk_timeout_ms == 35000, f"Expected SDK timeout 35000ms, got {sdk_timeout_ms}"
+
+        import inspect
+        source = inspect.getsource(ask_gemini)
+        assert "timeout=40.0" in source, "Outer asyncio timeout of 40.0s missing!"
+        buffer_seconds = 40.0 - (sdk_timeout_ms / 1000.0)
+        assert buffer_seconds >= 3.0, f"Timeout cushion too small: {buffer_seconds}s"
+        print(f"  ✓ Part D: Timeout alignment verified: SDK transport {sdk_timeout_ms}ms, outer deadline 40.0s (buffer: {buffer_seconds}s).", flush=True)
+
+    _unavailable_models.clear()
+
+
 def run_all_tests():
     print("=" * 75, flush=True)
     print("RUNNING GEMINI MODEL CONFIGURATION & RESILIENT FALLBACK TEST SUITE", flush=True)
@@ -527,16 +703,17 @@ def run_all_tests():
     test_3_model_unavailable_404_handling()
     test_4_invalid_api_key_handling()
     test_5_rate_limit_handling()
-    test_6_timeout_handling()
+    test_6_timeout_and_fallback_advancement()
     test_7_conversation_history()
     test_8_existing_chatbot_endpoint()
     test_9_followup_suggestions_and_rules()
     test_10_improved_intelligence_six_scenarios()
     test_11_context_injection_in_gemini_prompt()
     test_12_infer_target_role_priority_and_fallbacks()
+    test_13_timeout_cache_ttl_and_alignment()
 
     print("\n" + "=" * 75, flush=True)
-    print(">>> ALL 12 GEMINI CONFIGURATION & CAREER INTELLIGENCE TESTS PASSED! <<<", flush=True)
+    print(">>> ALL 13 GEMINI CONFIGURATION & CAREER INTELLIGENCE TESTS PASSED! <<<", flush=True)
     print("=" * 75, flush=True)
 
 
