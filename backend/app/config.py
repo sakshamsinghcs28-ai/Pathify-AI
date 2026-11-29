@@ -47,6 +47,10 @@ class AppSettings(BaseSettings):
     frontend_url: str = "http://localhost:5000"
     reset_token_expire_minutes: int = 20
 
+    # Google Gemini AI Mentor Settings
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.8-flash"
+
     @field_validator("jwt_secret_key", mode="before")
     @classmethod
     def validate_jwt_secret_key(cls, v: Optional[str]) -> str:
