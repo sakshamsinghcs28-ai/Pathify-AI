@@ -63,8 +63,60 @@ def test_cors_configuration():
     # 2. Active app_settings has secure origins and regex
     assert "*" not in app_settings.cors_origins
     assert "http://localhost:5000" in app_settings.cors_origins
+    assert "https://pathify-ai-frontend.vercel.app" in app_settings.cors_origins
     assert app_settings.cors_origin_regex is not None
-    print("  ✓ AppSettings CORS origins are verified safe for production.", flush=True)
+    print("  ✓ AppSettings CORS origins are verified safe for production (including Vercel).", flush=True)
+
+    # 3. Preflight OPTIONS request with Vercel origin
+    from starlette.middleware.cors import CORSMiddleware
+    from starlette.responses import PlainTextResponse
+
+    async def dummy_app(scope, receive, send):
+        response = PlainTextResponse("OK")
+        await response(scope, receive, send)
+
+    cors = CORSMiddleware(
+        app=dummy_app,
+        allow_origins=app_settings.cors_origins,
+        allow_origin_regex=app_settings.cors_origin_regex,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
+        allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
+    )
+
+    scope = {
+        "type": "http",
+        "method": "OPTIONS",
+        "path": "/api/health",
+        "headers": [
+            (b"origin", b"https://pathify-ai-frontend.vercel.app"),
+            (b"access-control-request-method", b"POST"),
+            (b"access-control-request-headers", b"authorization,content-type"),
+        ],
+    }
+
+    messages = []
+    async def send(message):
+        messages.append(message)
+
+    async def receive():
+        return {"type": "http.request"}
+
+    coro = cors(scope, receive, send)
+    try:
+        coro.send(None)
+    except StopIteration:
+        pass
+
+    start_msg = next((m for m in messages if m["type"] == "http.response.start"), None)
+    assert start_msg is not None, "Preflight response was not generated"
+    assert start_msg["status"] == 200, f"Expected 200 for preflight, got {start_msg['status']}"
+
+    headers = {k.decode().lower(): v.decode() for k, v in start_msg["headers"]}
+    assert headers.get("access-control-allow-origin") == "https://pathify-ai-frontend.vercel.app"
+    assert headers.get("access-control-allow-credentials") == "true"
+    assert "POST" in headers.get("access-control-allow-methods", "")
+    print("  ✓ OPTIONS preflight request for Vercel origin returns 200 OK with credentials.", flush=True)
 
 
 def test_exception_masking_in_production():

@@ -31,6 +31,7 @@ class AppSettings(BaseSettings):
         "http://127.0.0.1:5500",
         "http://localhost:5501",
         "http://127.0.0.1:5501",
+        "https://pathify-ai-frontend.vercel.app",
         "null",
     ]
     cors_origin_regex: Optional[str] = r"^(https://.*\.onrender\.com|http://(localhost|127\.0\.0\.1)(:\d+)?)$"
@@ -95,6 +96,7 @@ class AppSettings(BaseSettings):
             "http://127.0.0.1:5500",
             "http://localhost:5501",
             "http://127.0.0.1:5501",
+            "https://pathify-ai-frontend.vercel.app",
             "null",
         ]
         origins_set = set(default_origins)

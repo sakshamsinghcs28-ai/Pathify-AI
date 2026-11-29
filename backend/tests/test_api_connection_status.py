@@ -204,6 +204,10 @@ def test_backend_cors_configuration():
     assert any("8000" in origin for origin in app_settings.cors_origins), (
         "cors_origins must include port 8000"
     )
+    # Vercel production frontend origin
+    assert "https://pathify-ai-frontend.vercel.app" in app_settings.cors_origins, (
+        "cors_origins must include exact origin https://pathify-ai-frontend.vercel.app"
+    )
     # Origin 'null' for file:// requests
     assert "null" in app_settings.cors_origins, "cors_origins must include 'null' for file:// protocol"
 
@@ -215,7 +219,7 @@ def test_backend_cors_configuration():
     assert regex.match("http://127.0.0.1:8000"), "CORS regex must match http://127.0.0.1:8000"
     assert regex.match("http://localhost:5500"), "CORS regex must match Live Server http://localhost:5500"
     assert regex.match("https://pathify-ai.onrender.com"), "CORS regex must match Render domains"
-    print("  ✓ CORS settings allow port 8000, Live Server (5500/5501), and file:// ('null').")
+    print("  ✓ CORS settings allow Vercel origin, port 8000, Live Server (5500/5501), and file:// ('null').")
 
 
 def test_reset_password_page_alignment():
