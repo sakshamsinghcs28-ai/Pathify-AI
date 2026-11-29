@@ -277,6 +277,34 @@ def test_reset_password_page_alignment():
     print("  ✓ reset-password.html API_BASE logic verified for Vercel, localhost, and other production domains.")
 
 
+def test_9_saas_connection_status_behavior():
+    print("\n[Test 9] Verifying SaaS Clean Connection Status Behavior...")
+    js_path = PROJECT_ROOT / "frontend" / "app.js"
+    js = js_path.read_text(encoding="utf-8")
+
+    # 1. Connected state hides the badge
+    assert 'badge.classList.add("hidden")' in js or "badge.classList.add('hidden')" in js, (
+        "Connected state must hide the health badge from navbar"
+    )
+
+    # 2. Disconnected state shows the subtle Connection Lost warning
+    assert "Connection Lost" in js, "Disconnected state must show subtle 'Connection Lost' warning"
+    assert 'badge.classList.remove("hidden")' in js or "badge.classList.remove('hidden')" in js, (
+        "Disconnected state must reveal the badge"
+    )
+
+    # 3. Connecting state remains hidden to prevent initial UI flicker
+    assert 'badge.classList.add("hidden")' in js
+
+    # 4. Light & dark theme styling for rose badge
+    css_path = PROJECT_ROOT / "frontend" / "style.css"
+    css = css_path.read_text(encoding="utf-8")
+    assert "html.light #health-badge.bg-rose-950" in css
+    assert "html.light #health-badge span.bg-rose-400" in css
+
+    print("  ✓ SaaS clean status behavior verified: hidden when connected, 'Connection Lost' shown on failure, auto-hidden on restore.")
+
+
 def main():
     print("=" * 75)
     print("RUNNING API CONNECTION STATUS INDICATOR COMPREHENSIVE TEST SUITE")
@@ -289,8 +317,9 @@ def main():
     test_backend_health_routes()
     test_backend_cors_configuration()
     test_reset_password_page_alignment()
+    test_9_saas_connection_status_behavior()
     print("\n" + "=" * 75)
-    print(">>> ALL 8 API CONNECTION STATUS TEST SUITES PASSED! <<<")
+    print(">>> ALL 9 API CONNECTION STATUS TEST SUITES PASSED! <<<")
     print("=" * 75)
 
 

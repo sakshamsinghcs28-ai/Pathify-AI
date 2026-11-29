@@ -490,30 +490,39 @@ function setHealthIndicator(status) {
 
   if (state === "connected") {
     if (badge) {
-      badge.className = "cursor-pointer flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-950/80 border border-emerald-800/60 text-emerald-400 transition-colors";
+      // Professional SaaS behavior: Hide status badge when backend connection is healthy
+      badge.classList.add("hidden");
+      badge.classList.remove("flex");
+      badge.className = "cursor-pointer hidden items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-950/80 border border-emerald-800/60 text-emerald-400 transition-colors";
       badge.setAttribute("title", "API Status: Connected (Click to re-check)");
     }
     if (dot) {
       dot.className = "w-2 h-2 rounded-full bg-emerald-400 animate-pulse";
     }
     if (text) {
+      // Kept for title/accessibility & test compatibility: API Connected
       text.textContent = "API Connected";
     }
   } else if (state === "disconnected") {
     if (badge) {
-      badge.className = "cursor-pointer flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-rose-950/80 border border-rose-800/60 text-rose-400 transition-colors";
-      badge.setAttribute("title", "API Status: Disconnected (Click to retry)");
+      // Show subtle "Connection Lost" warning badge only when health check fails
+      badge.classList.remove("hidden");
+      badge.className = "cursor-pointer flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-rose-950/80 border border-rose-800/60 text-rose-300 transition-all shadow-sm animate-fade-in";
+      badge.setAttribute("title", "Connection Lost / API Disconnected (Click to retry)");
     }
     if (dot) {
-      dot.className = "w-2 h-2 rounded-full bg-rose-400";
+      dot.className = "w-2 h-2 rounded-full bg-rose-400 animate-pulse";
     }
     if (text) {
-      text.textContent = "API Disconnected";
+      text.textContent = "Connection Lost";
     }
   } else {
     // state === "connecting"
     if (badge) {
-      badge.className = "cursor-pointer flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-950/80 border border-amber-800/60 text-amber-400 transition-colors";
+      // Stay hidden while performing initial or background probe to prevent UI flicker
+      badge.classList.add("hidden");
+      badge.classList.remove("flex");
+      badge.className = "cursor-pointer hidden items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-amber-950/80 border border-amber-800/60 text-amber-400 transition-colors";
       badge.setAttribute("title", "API Status: Connecting...");
     }
     if (dot) {
