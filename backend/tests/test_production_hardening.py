@@ -4,6 +4,7 @@
 3. Prevention of internal exception details from leaking to users in 500/503 responses.
 """
 
+import asyncio
 import os
 import sys
 import json
@@ -12,9 +13,11 @@ from pathlib import Path
 # Add project root to sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+import httpx
+from httpx import ASGITransport
 from starlette.requests import Request
 from backend.app.config import AppSettings, app_settings
-from backend.app.main import global_unhandled_exception_handler
+from backend.app.main import app, global_unhandled_exception_handler
 
 
 def assert_raises(fn, *args, **kwargs):
@@ -160,8 +163,80 @@ def test_exception_masking_in_production():
         data_dev = json.loads(res_dev.body.decode("utf-8"))
         assert "SuperSecret123" in data_dev["detail"]
         print("  ✓ Global unhandled exception handler retains detail when debug=True for local troubleshooting.", flush=True)
+
+        # 3. Unhandled 500 responses include CORS headers for allowed Vercel origin, and omit for disallowed
+        app_settings.debug = False
+        allowed_req = Request({
+            "type": "http",
+            "method": "POST",
+            "scheme": "https",
+            "server": ("pathify-ai.onrender.com", 443),
+            "path": "/api/resume/correct/123",
+            "headers": [(b"origin", b"https://pathify-ai-frontend.vercel.app")],
+        })
+        coro_cors = global_unhandled_exception_handler(allowed_req, sensitive_exc)
+        try:
+            coro_cors.send(None)
+        except StopIteration as e:
+            res_cors = e.value
+
+        assert res_cors.status_code == 500
+        assert res_cors.headers.get("access-control-allow-origin") == "https://pathify-ai-frontend.vercel.app"
+        assert res_cors.headers.get("access-control-allow-credentials") == "true"
+
+        disallowed_req = Request({
+            "type": "http",
+            "method": "POST",
+            "scheme": "https",
+            "server": ("pathify-ai.onrender.com", 443),
+            "path": "/api/resume/correct/123",
+            "headers": [(b"origin", b"https://malicious-site.example.com")],
+        })
+        coro_blocked = global_unhandled_exception_handler(disallowed_req, sensitive_exc)
+        try:
+            coro_blocked.send(None)
+        except StopIteration as e:
+            res_blocked = e.value
+
+        assert res_blocked.status_code == 500
+        assert "access-control-allow-origin" not in res_blocked.headers
+        print("  ✓ Unhandled 500 responses include CORS headers only for allowed origins.", flush=True)
     finally:
         app_settings.debug = original_debug
+
+
+async def test_asgi_500_cors_headers():
+    """Verify full ASGI app stack attaches CORS headers on unhandled 500 exceptions."""
+    from fastapi.routing import APIRoute
+
+    route_path = "/api/__test_unhandled_500__"
+
+    async def boom():
+        raise RuntimeError("Simulated unhandled backend failure")
+
+    test_route = APIRoute(route_path, boom, methods=["POST"])
+    app.router.routes.insert(0, test_route)
+    try:
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            res = await client.post(
+                route_path,
+                headers={"Origin": "https://pathify-ai-frontend.vercel.app"},
+            )
+            assert res.status_code == 500, f"Expected 500, got {res.status_code}"
+            assert res.headers.get("access-control-allow-origin") == "https://pathify-ai-frontend.vercel.app"
+            assert res.headers.get("access-control-allow-credentials") == "true"
+            assert res.json().get("success") is False
+
+            res_evil = await client.post(
+                route_path,
+                headers={"Origin": "https://evil.example.com"},
+            )
+            assert res_evil.status_code == 500
+            assert "access-control-allow-origin" not in res_evil.headers
+        print("  ✓ Full ASGI middleware stack emits CORS headers on 500 responses for Vercel origin.", flush=True)
+    finally:
+        app.router.routes = [r for r in app.router.routes if getattr(r, "path", None) != route_path]
 
 
 if __name__ == "__main__":
@@ -169,4 +244,5 @@ if __name__ == "__main__":
     test_jwt_production_validation()
     test_cors_configuration()
     test_exception_masking_in_production()
+    asyncio.run(test_asgi_500_cors_headers())
     print("\nALL PRODUCTION HARDENING TESTS PASSED!\n", flush=True)

@@ -249,22 +249,33 @@ async def correct_resume_analysis(
         )
 
     # Update parsed data with corrections
-    current_parsed = dict(analysis.parsed_data)
-    if payload.contact:
+    current_parsed = dict(analysis.parsed_data or {})
+    if payload.contact is not None:
         current_parsed["contact"] = payload.contact.model_dump()
     if payload.extracted_skills is not None:
-        current_parsed["extracted_skills"] = payload.extracted_skills
+        cleaned_skills = [s.strip() for s in payload.extracted_skills if s and s.strip()]
+        current_parsed["extracted_skills"] = list(dict.fromkeys(cleaned_skills))
     if payload.experience_bullets is not None:
         current_parsed["bullets"] = payload.experience_bullets
 
-    # Role resolution
+    # Role resolution (analysis.role and its skill_requirements->skill are eager-loaded)
     role = analysis.role
     if payload.role_id:
         role = await get_role_by_id_or_slug(session, payload.role_id)
+        if not role:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Target career role '{payload.role_id}' not found.",
+            )
 
-    # Re-run analysis
+    # Re-run analysis using the corrected parsed data
     skills_res = await session.execute(select(Skill.name))
     known_skills = list(skills_res.scalars().all())
+    effective_jd = (
+        payload.job_description
+        if payload.job_description is not None
+        else analysis.target_job_description
+    )
 
     recalc = analyze_resume_data(
         raw_text=analysis.raw_text or "",
@@ -272,13 +283,17 @@ async def correct_resume_analysis(
         file_size_bytes=analysis.file_size_bytes,
         file_type=analysis.file_type,
         role=role,
-        job_description=payload.job_description or analysis.target_job_description,
+        job_description=effective_jd,
         reference_skills=known_skills,
+        parsed_override=current_parsed,
     )
-    recalc["parsed_data"] = current_parsed
+
+    target_role_title = role.title if role else "General Technical Pathway"
 
     # Update record
     analysis.role_id = role.id if role else None
+    if payload.job_description is not None:
+        analysis.target_job_description = payload.job_description
     analysis.parsed_data = current_parsed
     analysis.overall_score = recalc["overall_score"]
     analysis.pillar_formatting_score = recalc["pillar_formatting_score"]
@@ -298,7 +313,7 @@ async def correct_resume_analysis(
         success=True,
         id=str(analysis.id),
         filename=analysis.filename,
-        target_role_title=role.title if role else "General Technical Pathway",
+        target_role_title=target_role_title,
         overall_score=analysis.overall_score,
         pillar_formatting_score=analysis.pillar_formatting_score,
         pillar_content_score=analysis.pillar_content_score,

@@ -384,8 +384,13 @@ function renderResumeAnalysis(data) {
   const missingSkillsCountEl = document.getElementById("resume-stat-missing-skills");
 
   if (filenameEl) filenameEl.textContent = data.filename || "Resume Document";
-  if (targetRoleEl) targetRoleEl.textContent = (data.role && data.role.title) ? data.role.title : "General ATS Standard";
-  if (wordCountEl) wordCountEl.textContent = data.parsed_data?.raw_text ? data.parsed_data.raw_text.split(/\s+/).filter(Boolean).length : "-";
+  if (targetRoleEl) targetRoleEl.textContent = data.target_role_title || (data.role && data.role.title) || "General ATS Standard";
+  if (wordCountEl) {
+    const wc = data.parsed_data?.word_count;
+    wordCountEl.textContent = (wc !== undefined && wc !== null)
+      ? wc
+      : (data.parsed_data?.raw_text ? data.parsed_data.raw_text.split(/\s+/).filter(Boolean).length : "-");
+  }
   if (matchedSkillsCountEl) matchedSkillsCountEl.textContent = data.matched_skills ? data.matched_skills.length : 0;
   if (missingSkillsCountEl) missingSkillsCountEl.textContent = data.missing_skills ? data.missing_skills.length : 0;
 
@@ -399,7 +404,7 @@ function renderResumeAnalysis(data) {
   renderMissingSkillsSection(data.missing_skills, data.id);
 
   // 4. Render Job Description Matcher Section
-  renderJdMatchSection(data.jd_match_percentage, data.score_breakdown?.jd_match, data.matched_skills, data.missing_skills);
+  renderJdMatchSection(data.jd_match_percentage, data.jd_match || data.score_breakdown?.jd_match, data.matched_skills, data.missing_skills);
 
   // 5. Render Parsed Data & Extraction Studio
   renderExtractionStudio(data.parsed_data, data.id);
@@ -699,8 +704,8 @@ async function saveResumeCorrections(analysisId) {
     };
 
     const payload = {
-      corrected_skills: resumeState.correctedSkills,
-      corrected_contact: contactPayload,
+      contact: contactPayload,
+      extracted_skills: resumeState.correctedSkills,
     };
 
     const res = await fetch(`${API_BASE}/api/resume/correct/${analysisId}`, {
@@ -722,7 +727,10 @@ async function saveResumeCorrections(analysisId) {
 
     const updated = await res.json();
     resumeState.currentAnalysis = updated;
+    resumeState.extractedData = updated.parsed_data || resumeState.extractedData;
+    resumeState.correctedSkills = [...(updated.parsed_data?.extracted_skills || [])];
     renderResumeAnalysis(updated);
+    loadResumeHistory();
     showToast("Corrections saved and scores successfully recalculated!", "success");
   } catch (err) {
     console.error("Correction error:", err);
@@ -947,7 +955,7 @@ function renderHistoryTable(historyList) {
         <i data-lucide="file-text" class="w-4 h-4 text-indigo-400"></i>
         <span>${escapeHtml(item.filename)}</span>
       </td>
-      <td class="py-3 px-4 text-slate-300">${escapeHtml(item.target_role_title || "General")}</td>
+      <td class="py-3 px-4 text-slate-300">${escapeHtml(item.role_title || item.target_role_title || "General")}</td>
       <td class="py-3 px-4 font-bold ${scoreClass}">${scoreVal}/100</td>
       <td class="py-3 px-4 text-slate-400">${item.jd_match_percentage !== null ? `${Math.round(item.jd_match_percentage)}%` : "-"}</td>
       <td class="py-3 px-4 text-slate-500">${dateStr}</td>

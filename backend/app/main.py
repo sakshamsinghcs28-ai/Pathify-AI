@@ -1,4 +1,5 @@
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request
@@ -51,6 +52,26 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
 )
 
+def _cors_headers_for_request(request: Request) -> dict[str, str]:
+    """Attach CORS headers to error responses that bypass CORSMiddleware."""
+    origin = request.headers.get("origin")
+    if not origin:
+        return {}
+
+    is_allowed = origin in app_settings.cors_origins
+    if not is_allowed and app_settings.cors_origin_regex:
+        is_allowed = bool(re.fullmatch(app_settings.cors_origin_regex, origin))
+
+    if not is_allowed:
+        return {}
+
+    return {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Credentials": "true",
+        "Vary": "Origin",
+    }
+
+
 # Global exception handler ensuring all uncaught errors return JSON
 # In production, prevents internal exception or database traces from leaking to users
 @app.exception_handler(Exception)
@@ -67,6 +88,7 @@ async def global_unhandled_exception_handler(request: Request, exc: Exception):
             "detail": detail_msg,
             "success": False,
         },
+        headers=_cors_headers_for_request(request),
     )
 
 # Mount API routers first so /api/* routes take precedence

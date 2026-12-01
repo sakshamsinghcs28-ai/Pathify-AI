@@ -13,9 +13,9 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import select, delete, desc
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
-from database.models import CareerRole, Skill, User, ResumeAnalysis, Roadmap, RoadmapMilestone, RoadmapTask
+from database.models import CareerRole, CareerSkillRequirement, Skill, User, ResumeAnalysis, Roadmap, RoadmapMilestone, RoadmapTask
 from backend.app.services.resume_parser import parse_resume, extract_raw_text
 from backend.app.services.resume_improver import analyze_bullet_impact, BUZZWORD_REPLACEMENTS, ACTION_VERBS
 
@@ -339,13 +339,21 @@ def analyze_resume_data(
     role: Optional[CareerRole] = None,
     job_description: Optional[str] = None,
     reference_skills: Optional[List[str]] = None,
+    parsed_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Execute complete 4-pillar analysis and job description matching."""
-    parsed = parse_resume(raw_text, reference_skills=reference_skills)
+    parsed = (
+        parsed_override
+        if parsed_override is not None
+        else parse_resume(raw_text, reference_skills=reference_skills)
+    )
 
     f_score, f_data = score_pillar_formatting(parsed)
     c_score, c_data = score_pillar_content(parsed)
-    s_score, s_data, matched_skills, missing_skills = score_pillar_skills(parsed["extracted_skills"], role)
+    s_score, s_data, matched_skills, missing_skills = score_pillar_skills(
+        parsed.get("extracted_skills", []),
+        role,
+    )
     e_score, e_data = score_pillar_experience(parsed, role)
 
     # Weighted Overall Score
@@ -469,7 +477,11 @@ async def get_resume_analysis_by_id(
     """Retrieve a single resume analysis verifying ownership."""
     stmt = (
         select(ResumeAnalysis)
-        .options(selectinload(ResumeAnalysis.role))
+        .options(
+            selectinload(ResumeAnalysis.role)
+            .selectinload(CareerRole.skill_requirements)
+            .joinedload(CareerSkillRequirement.skill)
+        )
         .where(ResumeAnalysis.id == analysis_id, ResumeAnalysis.user_id == user_id)
     )
     res = await session.execute(stmt)

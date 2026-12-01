@@ -116,6 +116,12 @@ async def test_static_serving_of_resume_module():
         assert res_js.status_code == 200, f"Expected 200 for /js/resume.js, got {res_js.status_code}"
         assert "resumeState" in res_js.text
         assert "startResumeAnalysis" in res_js.text
+        assert "contact: contactPayload" in res_js.text
+        assert "extracted_skills: resumeState.correctedSkills" in res_js.text
+        assert "corrected_contact" not in res_js.text
+        assert "data.target_role_title" in res_js.text
+        assert "data.parsed_data?.word_count" in res_js.text
+        assert "data.jd_match" in res_js.text
 
     print("  ✓ Static files served correctly through FastAPI ASGI mount.")
 

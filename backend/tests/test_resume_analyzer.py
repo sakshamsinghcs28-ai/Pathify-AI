@@ -39,11 +39,12 @@ from backend.app.services.resume_improver import (
 from backend.app.services.resume_service import (
     analyze_resume_data,
     compute_jd_match,
+    get_resume_analysis_by_id,
     score_pillar_content,
     score_pillar_formatting,
 )
 from backend.app.services.resume_pdf_service import generate_resume_pdf_report
-from database.models import CareerRole, ResumeAnalysis
+from database.models import CareerRole, CareerSkillRequirement, ResumeAnalysis, Skill
 
 
 SAMPLE_RESUME_TEXT = """
@@ -152,7 +153,40 @@ def test_four_pillar_scoring():
     )
     assert 60 <= analysis["overall_score"] <= 100
     assert len(analysis["improvement_recommendations"]) >= 1
-    print("  ✓ Four-pillar scoring test passed.")
+
+    # 4. Recalculation with parsed_override must use corrected fields
+    role = CareerRole(slug="role-test", title="Full-Stack Developer")
+    req_skill = Skill(slug="docker", name="Docker", category="DevOps")
+    role.skill_requirements = [
+        CareerSkillRequirement(skill=req_skill, required_level=4, importance="required")
+    ]
+    base_parsed = parse_resume(SAMPLE_RESUME_TEXT)
+    base_parsed["extracted_skills"] = []
+    recalc_empty = analyze_resume_data(
+        raw_text=SAMPLE_RESUME_TEXT,
+        filename="Alex_Morgan_Resume.pdf",
+        file_size_bytes=len(SAMPLE_RESUME_TEXT),
+        file_type="application/pdf",
+        role=role,
+        parsed_override=base_parsed,
+    )
+    assert recalc_empty["pillar_skills_score"] == 0.0
+    assert len(recalc_empty["missing_skills"]) == 1
+
+    updated_parsed = dict(base_parsed)
+    updated_parsed["extracted_skills"] = ["Docker"]
+    recalc_fixed = analyze_resume_data(
+        raw_text=SAMPLE_RESUME_TEXT,
+        filename="Alex_Morgan_Resume.pdf",
+        file_size_bytes=len(SAMPLE_RESUME_TEXT),
+        file_type="application/pdf",
+        role=role,
+        parsed_override=updated_parsed,
+    )
+    assert recalc_fixed["pillar_skills_score"] == 100.0
+    assert len(recalc_fixed["matched_skills"]) == 1
+    assert len(recalc_fixed["missing_skills"]) == 0
+    print("  ✓ Four-pillar scoring & parsed_override recalculation test passed.")
 
 
 def test_job_description_keyword_matching():
@@ -238,6 +272,44 @@ async def test_fastapi_resume_endpoints():
         analysis_id = analyze_data["id"]
         assert analysis_id is not None
 
+        # 3b. Correct resume analysis (without passing role_id to verify eager loading of role.skill_requirements)
+        initial_skills = list(analyze_data["parsed_data"].get("extracted_skills", []))
+        missing_skill_names = [s["name"] for s in analyze_data.get("missing_skills", []) if s.get("name")]
+        updated_skills = list(dict.fromkeys(initial_skills + missing_skill_names))
+
+        correct_payload = {
+            "contact": {
+                "name": "Alex Morgan Updated",
+                "email": "corrected.alex@example.com",
+                "phone": "(555) 111-2222",
+                "linkedin": "https://linkedin.com/in/alexmorgan",
+                "github": "https://github.com/alexmorgan",
+            },
+            "extracted_skills": updated_skills,
+        }
+        correct_res = await client.post(
+            f"/api/resume/correct/{analysis_id}",
+            headers=headers,
+            json=correct_payload,
+        )
+        assert correct_res.status_code == 200, f"Correct failed: {correct_res.text}"
+        correct_data = correct_res.json()
+        assert correct_data["target_role_title"] == "Full-Stack Developer"
+        assert correct_data["parsed_data"]["contact"]["email"] == "corrected.alex@example.com"
+        assert correct_data["parsed_data"]["contact"]["name"] == "Alex Morgan Updated"
+        for s_name in missing_skill_names:
+            assert s_name in correct_data["parsed_data"]["extracted_skills"]
+        assert correct_data["pillar_skills_score"] >= analyze_data["pillar_skills_score"]
+        assert len(correct_data["missing_skills"]) == 0
+
+        # Invalid role_id in correction returns 404
+        bad_role_res = await client.post(
+            f"/api/resume/correct/{analysis_id}",
+            headers=headers,
+            json={"role_id": "nonexistent-role-slug"},
+        )
+        assert bad_role_res.status_code == 404
+
         # 4. Bullet Rewrite Endpoint
         rewrite_res = await client.post("/api/resume/rewrite-bullet", headers=headers, json={
             "bullet_text": "Responsible for managing web servers and fixing bugs.",
@@ -285,6 +357,13 @@ async def test_fastapi_resume_endpoints():
 
         blocked_pdf = await client.get(f"/api/resume/report/{analysis_id}/download", headers=headers_b)
         assert blocked_pdf.status_code == 404, "User B should not download User A's PDF"
+
+        blocked_correct = await client.post(
+            f"/api/resume/correct/{analysis_id}",
+            headers=headers_b,
+            json={"extracted_skills": ["Python"]},
+        )
+        assert blocked_correct.status_code == 404, "User B should not correct User A's resume"
 
         # 10. Delete History
         del_res = await client.delete(f"/api/resume/history/{analysis_id}", headers=headers)
